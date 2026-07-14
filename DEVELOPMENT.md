@@ -369,6 +369,15 @@ machines; 50-instance session stays within callback budget.
 One offline faster-than-real-time render engine on the worker pool, then
 three thin features on top of it:
 
+> **P5a status: the offline render engine itself is DONE**
+> ([OfflineRenderer.h](client/engine/OfflineRenderer.h), tests in
+> [offline_render_tests](client/tests/offline_render_tests.cpp)): private
+> Engine+exchange reuse the RT DSP verbatim — offline output proven
+> **bit-identical** to live playback; deterministic; WAV out; latent
+> sandboxed chains land content at exact timeline positions (feed from
+> `start−preroll`, discard `preroll+chainLatency`); ~2 200× real time on
+> a plugin-free arrangement. Freeze / auto-stems / export (below) remain.
+
 1. **Freeze-from-slot** ("frozen tail" from slot N onward, §5.3) — the
    universal mechanism, also the CPU-relief feature for everyone
 2. **Auto-stems for non-owners:** owner's client watches for state/content

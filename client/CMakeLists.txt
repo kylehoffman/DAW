@@ -212,3 +212,14 @@ target_link_libraries(loopback_probe PRIVATE
   juce::juce_events
   juce::juce_recommended_config_flags
 )
+
+# ---- offline render engine tests (P5a) -----------------------------------------
+juce_add_console_app(offline_render_tests PRODUCT_NAME "offline_render_tests")
+target_sources(offline_render_tests PRIVATE tests/offline_render_tests.cpp)
+target_compile_definitions(offline_render_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(offline_render_tests PRIVATE
+  juce::juce_audio_formats
+  juce::juce_audio_basics
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)

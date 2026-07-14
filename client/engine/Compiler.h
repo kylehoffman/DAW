@@ -91,16 +91,22 @@ public:
         int64_t maxLatency = 0;
         for (const auto& t : snap->tracks) maxLatency = std::max(maxLatency, t.delayComp);
         for (auto& t : snap->tracks) t.delayComp = maxLatency - t.delayComp;
+        lastMaxChainLatency_ = maxLatency; // offline render trims this shift
 
         const uint64_t v = snap->version;
         exchange_.publish(snap.release());
         return v;
     }
 
+    /** Max summed chain latency of the last compile — with linear-routing
+        PDC every track is uniformly this late relative to the timeline. */
+    int64_t lastMaxChainLatency() const { return lastMaxChainLatency_; }
+
 private:
     SampleCache& cache_;
     SnapshotExchange& exchange_;
     uint64_t version_ = 0;
+    int64_t lastMaxChainLatency_ = 0;
 };
 
 } // namespace daw::engine
