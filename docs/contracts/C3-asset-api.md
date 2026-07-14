@@ -1,6 +1,15 @@
 # C3 — Asset API Contract
 
-**Version:** 1.0.0 (draft, frozen at G0)
+**Version:** 2.0.0 (P3 implementation rev)
+
+> **2.0.0 (P3):** hash function is **SHA-256**, not BLAKE3 as drafted at G0.
+> Rationale: SHA-256 is native on both sides (Node `crypto`,
+> `juce::SHA256`) — zero new vendored dependencies; hashing cost is
+> irrelevant at P3 asset sizes/rates. The address format is
+> **`sha256:<hex>`** — algorithm-prefixed, so a future BLAKE3 migration is
+> the re-address pass this change policy already prescribes, with both
+> address families coexisting during it. No deployed assets existed at the
+> time of this change. (Major bump per the change policy below.)
 **Boundary:** client asset transfer manager ↔ sync server asset store.
 PLAN.md §2.2–§2.3, §5.2–§5.3. **Companion:**
 [C1](C1-engine-snapshot.md) (snapshots reference assets by handle),
@@ -8,7 +17,7 @@ PLAN.md §2.2–§2.3, §5.2–§5.3. **Companion:**
 
 ## Model: content-addressed blob store
 
-- **Address = BLAKE3 hash of content.** Identical bytes → one address →
+- **Address = SHA-256 hash of content** (`sha256:<hex>`). Identical bytes → one address →
   synced once (dedupe). An `assetRef` in the CRDT doc is just this hash
   plus metadata; **bytes never travel in the op stream.**
 - **Immutable.** An address always denotes the same bytes. "New version of
@@ -39,7 +48,7 @@ HEAD  /asset/{hash}                            -> 200 (exists) | 404   # dedupe 
 GET   /asset/{hash}/meta                       -> { size, kind, refcount? }
 ```
 
-- **Upload flow:** client BLAKE3-hashes locally → `HEAD` (skip if exists,
+- **Upload flow:** client hashes locally → `HEAD` (skip if exists,
   the dedupe win) → `init` → send only missing chunks (`have` enables
   resume) → `complete`; server **verifies the hash** before accepting
   (`409` on mismatch — guards corruption and lying clients).
@@ -65,7 +74,7 @@ GET   /asset/{hash}/meta                       -> { size, kind, refcount? }
 
 ## Invariants
 
-1. Address is exactly BLAKE3(content); server rejects mismatches.
+1. Address is exactly `sha256:` + SHA-256(content); server rejects mismatches.
 2. Bytes are immutable per address; no in-place mutation.
 3. Op stream carries refs, never asset bytes.
 4. A completed asset is fully durable before any op references it becomes

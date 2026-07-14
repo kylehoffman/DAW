@@ -228,9 +228,14 @@ export class SyncServer {
 }
 
 // CLI entry: node --import tsx src/server.ts [port] [dataDir]
+// Also hosts the C3 asset store on port+1 (convention the client relies on).
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.argv[2] ?? 8765)
   const dataDir = process.argv[3] ?? './data'
   const server = new SyncServer({ port, dataDir })
-  server.listening().then((p) => console.log(`sync server on :${p}, data in ${dataDir}`))
+  server.listening().then(async (p) => {
+    const { AssetStore } = await import('./assets.js')
+    const assetPort = await new AssetStore(`${dataDir}/assets`).listen(p + 1)
+    console.log(`sync server on :${p}, assets on :${assetPort}, data in ${dataDir}`)
+  })
 }

@@ -138,6 +138,19 @@ public:
         return rec;
     }
 
+    /** Point a clip at (new) content — recorded take landing, blob repoint. */
+    EditRecord setClipAssetRef(const std::string& trackId, const std::string& clipId,
+                               const std::string& assetRef)
+    {
+        EditRecord rec { "set clip asset" };
+        rec.fields.push_back({ trackId, clipId, "assetRef",
+                               clipVar(trackId, clipId).getProperty("assetRef", juce::var()),
+                               juce::var(juce::String(assetRef)) });
+        YInput in = assetRef.empty() ? yinput_null() : yinput_string(assetRef.c_str());
+        setClipInput(trackId, clipId, "assetRef", in);
+        return rec;
+    }
+
     /** Slip: shift the source-audio window without moving the clip. */
     EditRecord slipClip(const std::string& trackId, const std::string& clipId, int64_t deltaSamples)
     {

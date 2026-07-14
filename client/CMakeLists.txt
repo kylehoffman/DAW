@@ -42,8 +42,11 @@ target_link_libraries(engine_tests PRIVATE
   juce::juce_recommended_config_flags
 )
 
-# ---- P1 walking-skeleton GUI client ------------------------------------------
-juce_add_gui_app(daw_client PRODUCT_NAME "DAW P1")
+# ---- GUI client (P1 skeleton + P2 locks/undo + P3 recording) -----------------
+juce_add_gui_app(daw_client
+  PRODUCT_NAME "DAW P1"
+  MICROPHONE_PERMISSION_ENABLED TRUE
+  MICROPHONE_PERMISSION_TEXT "Recording audio from your interface")
 target_sources(daw_client PRIVATE app/Main.cpp)
 target_compile_definitions(daw_client PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(daw_client PRIVATE
@@ -52,6 +55,7 @@ target_link_libraries(daw_client PRIVATE
   juce::juce_audio_devices
   juce::juce_audio_formats
   juce::juce_audio_basics
+  juce::juce_cryptography
   juce::juce_events
   juce::juce_recommended_config_flags
 )
@@ -64,6 +68,38 @@ target_link_libraries(sync_e2e PRIVATE
   yrs_ffi
   juce::juce_audio_formats
   juce::juce_audio_basics
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- recording tests (headless, synthetic input) -----------------------------
+juce_add_console_app(recording_tests PRODUCT_NAME "recording_tests")
+target_sources(recording_tests PRIVATE tests/recording_tests.cpp)
+target_compile_definitions(recording_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(recording_tests PRIVATE
+  juce::juce_audio_formats
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- real-device probe (Scarlett; run manually from a terminal) ---------------
+juce_add_console_app(scarlett_probe PRODUCT_NAME "scarlett_probe")
+target_sources(scarlett_probe PRIVATE tests/scarlett_probe.cpp)
+target_compile_definitions(scarlett_probe PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(scarlett_probe PRIVATE
+  juce::juce_audio_devices
+  juce::juce_audio_formats
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- transfer manager tests (real asset store; see tests/run_transfer_tests.sh)
+juce_add_console_app(transfer_tests PRODUCT_NAME "transfer_tests")
+target_sources(transfer_tests PRIVATE tests/transfer_tests.cpp)
+target_compile_definitions(transfer_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(transfer_tests PRIVATE
+  juce::juce_audio_formats
+  juce::juce_cryptography
   juce::juce_events
   juce::juce_recommended_config_flags
 )

@@ -5,12 +5,17 @@
 // SnapshotExchange only.
 #pragma once
 
+#include "SystemConfig.h"
 #include "../crdt/ProjectDoc.h"
 #include "../crdt/UndoEngine.h"
 #include "../net/SyncSession.h"
+#include "../net/TransferManager.h"
 #include "../engine/Compiler.h"
 #include "../engine/Engine.h"
+#include "../engine/Recorder.h"
 #include <juce_audio_devices/juce_audio_devices.h>
+#include <set>
+#include <thread>
 
 namespace daw::app
 {
@@ -36,7 +41,8 @@ public:
         };
         session.onConnected = [this] { reconcileStagedEdits(); };
 
-        deviceManager.initialiseWithDefaultDevices(0, 2);
+        deviceManager.initialiseWithDefaultDevices(2, 2); // inputs for recording (P3)
+        monitoring_.store(config.monitorByDefault());     // system setting (§9)
         deviceManager.addAudioCallback(this);
         startTimerHz(30); // poll socket + flush local ops
     }
@@ -50,6 +56,10 @@ public:
 
     bool connect(const juce::String& host, int port, const juce::String& projectId)
     {
+        // C3 asset store lives at sync port + 1 (server.ts CLI convention)
+        transfers = std::make_unique<net::TransferManager>(
+            "http://" + host + ":" + juce::String(port + 1),
+            config.assetCacheDir());
         return session.connect(host, port, projectId, "dev");
     }
 
@@ -137,6 +147,74 @@ public:
         localEdited();
     }
 
+    // ---- recording take flow (§4.3): placeholder -> record -> land ----------
+
+    bool isRecording() const { return recorder.recording(); }
+    bool monitoring() const { return monitoring_.load(); }
+    void setMonitoring(bool on) { monitoring_.store(on); }
+
+    /** Punch in on a track at the current transport position. Peers see a
+        placeholder clip immediately (assetRef null renders silent). */
+    bool startRecording(const std::string& trackId)
+    {
+        if (isRecording() || model.tracks.empty()) return false;
+        const int64_t punchIn = engine.transport().position.load();
+        const juce::File take = juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("daw-takes")
+            .getChildFile("take-" + juce::Uuid().toDashedString().substring(0, 8) + ".wav");
+        take.getParentDirectory().createDirectory();
+        if (!recorder.start(take, sampleRate(), 2, punchIn)) return false;
+
+        recordingTrack_ = trackId;
+        recordingClip_ = "c-" + juce::Uuid().toDashedString().substring(0, 8).toStdString();
+        // provisional placeholder: length grows to real value at punch-out
+        undo.record(project.addClip(recordingTrack_, recordingClip_, "", punchIn,
+                                    (int64_t) sampleRate())); // 1s placeholder
+        engine.transport().playing = true;
+        localEdited();
+        toast("recording…");
+        return true;
+    }
+
+    /** Punch out: close the take, compensate for reported device latency,
+        land it locally (instantly playable), upload in the background. */
+    void stopRecording()
+    {
+        if (!isRecording()) return;
+        const auto take = recorder.stop();
+
+        // §4.2: recorded material is late by reported in+out latency
+        int inLat = 0, outLat = 0;
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+        {
+            inLat = dev->getInputLatencyInSamples();
+            outLat = dev->getOutputLatencyInSamples();
+        }
+        const int64_t start = engine::compensatedClipStart(take.punchInSample, inLat, outLat);
+
+        const juce::String ref = net::TransferManager::hashFile(take.file);
+        cache.load(ref.toStdString(), take.file); // playable locally right now
+
+        undo.beginGesture(); // punch-out finalization = one undo step
+        undo.record(project.setClipField(recordingTrack_, recordingClip_, "start", start));
+        undo.record(project.setClipField(recordingTrack_, recordingClip_, "length", take.lengthSamples));
+        undo.record(project.setClipAssetRef(recordingTrack_, recordingClip_, ref.toStdString()));
+        undo.endGesture();
+        localEdited();
+
+        // background upload; peers' resolveAssets downloads on arrival
+        if (transfers != nullptr)
+        {
+            std::thread([tm = transfers.get(), file = take.file] {
+                tm->upload(file);
+            }).detach();
+        }
+        toast("take landed (" + std::to_string((int64_t) take.lengthSamples) + " samples)"
+              + (recorder.overruns() ? " — OVERRUNS!" : ""));
+        recordingTrack_.clear();
+        recordingClip_.clear();
+    }
+
     void sendCursor(const std::string& trackId, int64_t sample)
     {
         auto* cursor = new juce::DynamicObject();
@@ -150,9 +228,12 @@ public:
     double sampleRate() const { return currentSampleRate_; }
 
     // ---- shared state the UI reads ------------------------------------------
+    SystemConfig config; // per-machine (§9); never enters the CRDT
     crdt::ProjectDoc project;
     net::SyncSession session;
     crdt::UndoEngine undo { project };
+    engine::Recorder recorder;
+    std::unique_ptr<net::TransferManager> transfers;
     engine::ProjectModel model; // last compiled model (paint source)
     engine::SampleCache cache;
     engine::SnapshotExchange exchange;
@@ -174,14 +255,34 @@ private:
         notify();
     }
 
-    /** Load any file:-referenced assets that appeared via remote ops and are
-        present on this machine; unsynced ones stay placeholders (silent). */
+    /** Resolve assets that appeared via remote ops: file: refs load from the
+        local path (P1 flow); sha256: refs download from the asset store in
+        the background (§4.3 placeholder -> playable). Unresolved clips stay
+        placeholders (silent). */
     void resolveAssets()
     {
         for (const auto& t : project.toModel().tracks)
             for (const auto& c : t.clips)
-                if (c.assetRef.rfind("file:", 0) == 0 && cache.get(c.assetRef) == nullptr)
+            {
+                if (cache.get(c.assetRef) != nullptr) continue;
+                if (c.assetRef.rfind("file:", 0) == 0)
                     cache.load(c.assetRef, juce::File(juce::String(c.assetRef.substr(5))));
+                else if (c.assetRef.rfind("sha256:", 0) == 0 && transfers != nullptr
+                         && downloading_.insert(c.assetRef).second)
+                {
+                    std::thread([this, ref = c.assetRef] {
+                        const juce::File f = transfers->download(juce::String(ref));
+                        juce::MessageManager::callAsync([this, ref, f] {
+                            downloading_.erase(ref);
+                            if (f.existsAsFile())
+                            {
+                                cache.load(ref, f); // placeholder flips playable
+                                recompile();
+                            }
+                        });
+                    }).detach();
+                }
+            }
     }
 
     void notify()
@@ -278,12 +379,22 @@ private:
     }
 
     // ---- audio thread --------------------------------------------------------
-    void audioDeviceIOCallbackWithContext(const float* const*, int,
+    void audioDeviceIOCallbackWithContext(const float* const* inputs, int numInputs,
                                           float* const* outputs, int numOutputs,
                                           int numSamples,
                                           const juce::AudioIODeviceCallbackContext&) override
     {
         engine.render(outputs, numOutputs, numSamples);
+        recorder.captureBlock(inputs, numInputs, numSamples); // no-op unless recording
+
+        // LIVE monitoring (§4.4): local-only input passthrough, post-mix
+        if (monitoring_.load(std::memory_order_relaxed) && numInputs > 0)
+            for (int ch = 0; ch < numOutputs; ++ch)
+            {
+                const float* in = inputs[juce::jmin(ch, numInputs - 1)];
+                if (outputs[ch] != nullptr && in != nullptr)
+                    juce::FloatVectorOperations::add(outputs[ch], in, numSamples);
+            }
     }
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
@@ -297,6 +408,9 @@ private:
     std::string gestureTrack_, gestureClip_;
     uint32_t lastLockRenew_ = 0;
     std::map<std::string, crdt::EditRecord> staged_; // offline edits awaiting locks
+    std::atomic<bool> monitoring_ { false };
+    std::string recordingTrack_, recordingClip_;
+    std::set<std::string> downloading_; // in-flight asset downloads (message thread)
 };
 
 } // namespace daw::app

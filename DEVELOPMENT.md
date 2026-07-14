@@ -86,20 +86,24 @@ Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
 
 ## 3. Phases in detail
 
-> **Status:** P2 complete — locks + undo core green (see
-> [P2 exit-criteria evidence](#p2-exit-criteria-status)). P1 walking
-> skeleton closed before it ([P1 evidence](#p1-exit-criteria-status)); P0 +
-> Gate **G0** closed first ([sync](spikes/sync/FINDINGS.md),
+> **Status:** P3 code-complete — recording + assets green (see
+> [P3 exit-criteria evidence](#p3-exit-criteria-status)); the ±1 ms
+> loopback verification is the one open item, waiting on a 60-second
+> physical patch (Scarlett line-out → input 2). P2 (locks + undo)
+> closed before it ([P2 evidence](#p2-exit-criteria-status)); P1 walking
+> skeleton before that ([P1 evidence](#p1-exit-criteria-status)); P0 +
+> Gate **G0** first ([sync](spikes/sync/FINDINGS.md),
 > [engine](spikes/engine/FINDINGS.md)): CRDT = Yjs (client uses
 > [yrs](client/vendor/y-crdt), the wire-compatible Rust port, via its C
 > FFI), engine = C++/JUCE, UI shell = JUCE-native, contracts C1/C2/C3
-> versioned ([docs/contracts](docs/contracts/README.md)).
+> versioned ([docs/contracts](docs/contracts/README.md); C3 bumped to
+> 2.0.0 — SHA-256 addressing).
 >
-> Non-blocking follow-ups carried forward: (1) re-run `engine_spike` on a
-> real interface for §4.2 latency (needed by P3), (2) edit-storm-under-
-> playback overrun test wants real audio hardware (render path proven
-> allocation-free in [engine_tests](client/tests/engine_tests.cpp) test 4).
-> **Next: P3 (recording + assets).**
+> Real-interface numbers landed (Scarlett Solo, 44.1 kHz / 512):
+> reported in 14.69 ms + out 12.20 ms = **26.89 ms round-trip**; capture
+> at zero FIFO overruns. Carried forward: edit-storm-under-playback
+> overrun test on hardware; MIDI capture and loop-record take lanes
+> deferred (comping UX is P6 anyway). **Next: P4 (plugins).**
 
 ### P0 — De-risking spikes (parallel, throwaway-permitted)
 
@@ -259,6 +263,37 @@ Engine-heavy; also delivers the asset store that P4 (plugin blobs) and P5
 sample-aligned (loopback test within ±1 ms); peer sees placeholder become
 playable without interaction; upload survives client restart mid-transfer;
 identical file re-recorded elsewhere does not re-upload (dedupe proof).
+
+<a id="p3-exit-criteria-status"></a>
+**P3 exit-criteria status:**
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Sample-aligned tracking (loopback ±1 ms) | ⏳ pending hardware patch | compensation math + wiring done ([Recorder.h](client/engine/Recorder.h) `compensatedClipStart`, applied at punch-out in [AppState.h](client/app/AppState.h)); Scarlett reported latencies captured (in 648 + out 538 samples @ 44.1 kHz = 26.89 ms). Verification = 60 s with line-out patched to input 2 |
+| Peer sees placeholder become playable, no interaction | ✅ | [transfer_tests](client/tests/transfer_tests.cpp) §5: peer renders silence on the placeholder, then hears the take after the background download lands |
+| Upload survives client restart mid-transfer | ✅ | client abort-and-resume ([transfer_tests](client/tests/transfer_tests.cpp) §3) + server-restart chunk survival ([assets.test.ts](server/test/assets.test.ts)) |
+| Identical file re-recorded elsewhere doesn't re-upload | ✅ | dedupe short-circuit at init, 0 chunks sent (both suites) |
+
+**What shipped:**
+- [C3 asset store](server/src/assets.ts) (v2.0.0, `sha256:` addressing):
+  chunked + resumable uploads, hash-verified completion (409 on mismatch),
+  range GET, atomic writes; co-hosted on sync port + 1
+- [TransferManager.h](client/net/TransferManager.h): hash → init (dedupe /
+  resume state) → missing chunks only → verified complete; downloads
+  content-verified into a hash-keyed local cache
+- [Recorder.h](client/engine/Recorder.h): RT capture (zero-alloc,
+  lock-free FIFO, overrun-counting) → writer thread → 24-bit WAV; proven
+  sample-accurate on synthetic input and on the real Scarlett Solo
+- Take flow in [AppState.h](client/app/AppState.h): punch-in creates a
+  CRDT placeholder clip peers see immediately; punch-out lands the take
+  locally (instantly playable), applies §4.2 latency compensation, and
+  uploads in the background; peers' `resolveAssets` downloads `sha256:`
+  refs and flips placeholders playable
+- LIVE monitoring toggle (§4.4): local-only input passthrough in the
+  device callback; Rec/Monitor transport buttons
+- §9 settings split plumbing: [SystemConfig.h](client/app/SystemConfig.h)
+  (per-machine JSON: device, buffer, cache dir, monitor default) vs
+  project settings in the CRDT doc
 
 ### P4 — Plugins
 

@@ -29,7 +29,13 @@ public:
         if (auto it = cache_.find(assetRef); it != cache_.end())
             return it->second;
 
-        std::unique_ptr<juce::AudioFormatReader> reader(formats_.createReaderFor(file));
+        // stream overload sniffs content, not extension — cached assets are
+        // stored under their content hash with no file extension
+        auto stream = std::make_unique<juce::FileInputStream>(file);
+        if (!stream->openedOk())
+            return nullptr;
+        std::unique_ptr<juce::AudioFormatReader> reader(
+            formats_.createReaderFor(std::move(stream)));
         if (reader == nullptr)
             return nullptr;
 

@@ -40,8 +40,28 @@ public:
         addTrackButton.onClick = [this] {
             state.addTrack("Track " + juce::String((int) state.model.tracks.size() + 1));
         };
+        recordButton.onClick = [this] {
+            if (state.isRecording())
+            {
+                state.stopRecording();
+                recordButton.setButtonText("Rec");
+                recordButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff444444));
+            }
+            else if (!state.model.tracks.empty()
+                     && state.startRecording(state.model.tracks.front().id))
+            {
+                recordButton.setButtonText("Stop");
+                recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::darkred);
+            }
+        };
+        monitorButton.setClickingTogglesState(true);
+        monitorButton.onClick = [this] {
+            state.setMonitoring(monitorButton.getToggleState()); // local-only (§4.4)
+        };
 
-        for (auto* b : { &playButton, &rewindButton, &addTrackButton }) addAndMakeVisible(b);
+        for (auto* b : { &playButton, &rewindButton, &addTrackButton,
+                         &recordButton, &monitorButton })
+            addAndMakeVisible(b);
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
         status.setJustificationType(juce::Justification::centredRight);
@@ -63,6 +83,10 @@ public:
         rewindButton.setBounds(bar.removeFromLeft(70));
         bar.removeFromLeft(6);
         addTrackButton.setBounds(bar.removeFromLeft(90));
+        bar.removeFromLeft(6);
+        recordButton.setBounds(bar.removeFromLeft(70));
+        bar.removeFromLeft(6);
+        monitorButton.setBounds(bar.removeFromLeft(90));
         status.setBounds(bar);
         arrangement.setBounds(r);
     }
@@ -106,6 +130,7 @@ private:
     AppState state;
     ArrangementView arrangement;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
+    juce::TextButton recordButton { "Rec" }, monitorButton { "Monitor" };
     juce::Label status;
     juce::String statusText;
     juce::String toastText;
