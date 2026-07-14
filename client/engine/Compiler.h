@@ -23,6 +23,20 @@ public:
     std::function<RtProcessor*(const std::string& slotId)> resolveProcessor;
     std::function<int(const std::string& slotId)> resolveLatency;
 
+    /** §5.3 stem substitution policy. Return true to replace the track's
+        clips + chain with its rendered stem (freeze / missing plugin).
+        Default: manual freeze, or a stem exists and some chain slot doesn't
+        resolve to a live processor on THIS machine (not installed / dead). */
+    std::function<bool(const TrackModel&)> shouldSubstituteStem =
+        [this](const TrackModel& t) {
+            if (t.freeze.stemRef.empty()) return false;
+            if (t.freeze.manual) return true;
+            for (const auto& s : t.chain)
+                if (resolveProcessor == nullptr || resolveProcessor(s.id) == nullptr)
+                    return true;
+            return false;
+        };
+
     /** Compile and publish. Returns the published version. */
     uint64_t compileAndPublish(const ProjectModel& model)
     {
@@ -48,6 +62,28 @@ public:
             TrackNode node;
             node.gain = dbToLinear(tm->gainDb);
             node.pan = juce::jlimit(-1.0f, 1.0f, tm->pan);
+
+            // §5.3: substitute the rendered stem for clips + chain when the
+            // policy says so and the stem audio is actually available; the
+            // mixer stays live on top. Frozen tracks add no chain latency.
+            if (shouldSubstituteStem && shouldSubstituteStem(*tm))
+            {
+                if (auto stem = cache_.get(tm->freeze.stemRef))
+                {
+                    ClipInstance ci;
+                    ci.source = std::move(stem);
+                    ci.startSample = tm->freeze.stemStart;
+                    ci.offset = 0;
+                    ci.length = tm->freeze.stemLength;
+                    ci.gain = 1.0f;
+                    node.clips.push_back(std::move(ci));
+                    node.delayComp = 0;
+                    snap->tracks.push_back(std::move(node));
+                    continue;
+                }
+                // stem not downloaded yet: fall through to the live path
+                // (unresolvable slots bypass; peers hear dry until it lands)
+            }
             node.clips.reserve(tm->clips.size());
 
             std::vector<const ClipModel*> clips;

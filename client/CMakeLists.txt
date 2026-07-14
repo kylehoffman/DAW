@@ -223,3 +223,15 @@ target_link_libraries(offline_render_tests PRIVATE
   juce::juce_events
   juce::juce_recommended_config_flags
 )
+
+# ---- P5 render-path tests (freeze/stems/export; see tests/run_render_tests.sh)
+juce_add_console_app(render_tests PRODUCT_NAME "render_tests")
+target_sources(render_tests PRIVATE tests/render_tests.cpp)
+target_compile_definitions(render_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(render_tests PRIVATE
+  yrs_ffi
+  juce::juce_audio_formats
+  juce::juce_cryptography
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)

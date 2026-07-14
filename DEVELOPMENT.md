@@ -369,14 +369,7 @@ machines; 50-instance session stays within callback budget.
 One offline faster-than-real-time render engine on the worker pool, then
 three thin features on top of it:
 
-> **P5a status: the offline render engine itself is DONE**
-> ([OfflineRenderer.h](client/engine/OfflineRenderer.h), tests in
-> [offline_render_tests](client/tests/offline_render_tests.cpp)): private
-> Engine+exchange reuse the RT DSP verbatim — offline output proven
-> **bit-identical** to live playback; deterministic; WAV out; latent
-> sandboxed chains land content at exact timeline positions (feed from
-> `start−preroll`, discard `preroll+chainLatency`); ~2 200× real time on
-> a plugin-free arrangement. Freeze / auto-stems / export (below) remain.
+> **P5 status: COMPLETE** (engine + all three features; evidence below).
 
 1. **Freeze-from-slot** ("frozen tail" from slot N onward, §5.3) — the
    universal mechanism, also the CPU-relief feature for everyone
@@ -392,6 +385,37 @@ including with the owner offline; owner tweaks a knob → peer's stem
 updates without either user doing anything; offline bounce of the demo
 project is sample-identical across two machines holding the same assets;
 render engine reuses the RT graph code (no forked DSP paths).
+
+<a id="p5-exit-criteria-status"></a>
+**P5 exit-criteria status** (suite: [render_tests](client/tests/render_tests.cpp),
+`run_render_tests.sh`):
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Peer without the plugin hears the owner's tone, owner offline | ✅ | render_tests §2: peer replica has only doc bytes + asset store (no plugin, no owner) — output bit-equal to the owner's live plugin render |
+| Owner tweaks knob → peer's stem updates, nobody does anything | ✅ | render_tests §3: param op → [StemService](client/render/StemService.h) debounced re-render + upload + version bump → peer re-renders at the new gain |
+| Bounce sample-identical across replicas holding the same assets | ✅ | render_tests §4: same doc state bounced on two replicas — SHA-256-identical WAV bytes |
+| Render engine reuses RT graph (no forked DSP) | ✅ | P5a: offline output bit-identical to live render ([offline_render_tests](client/tests/offline_render_tests.cpp)); ~2 200× real time plugin-free |
+
+**What shipped:**
+- P5a [OfflineRenderer.h](client/engine/OfflineRenderer.h): private
+  Engine+exchange drive the RT DSP verbatim; latency trim = feed from
+  `start−preroll`, discard `preroll+chainLatency` (impulse lands
+  sample-exact through a latent sandboxed chain)
+- §5.3 substitution in the [Compiler](client/engine/Compiler.h): policy
+  hook replaces clips+chain with the stem clip (mixer stays live, frozen
+  tracks add no PDC latency); v1 granularity whole-track per PLAN;
+  `freeze` map in the CRDT track ([ProjectDoc.h](client/crdt/ProjectDoc.h))
+- [StemRender.h](client/render/StemRender.h): track stem via dedicated
+  sandboxes (params + blob applied, settle-pumped) — shared by manual
+  freeze, auto-stems, and export
+- [StemService.h](client/render/StemService.h): content-hash watcher
+  (clips + chain, mixer excluded), debounce, render→upload→CRDT publish
+- [Export.h](client/render/Export.h): master bounce 16/24/32f WAV + m4a
+  (AAC via afconvert), per-track stem export
+- Deferred with the P4 UI bundle: freeze button + "owned by X, not
+  installed" read-only slot chip (mechanism proven headless; chain UI
+  doesn't exist yet)
 
 ### P6 — Persistence, polish, beta
 

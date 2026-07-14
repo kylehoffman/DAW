@@ -312,6 +312,34 @@ public:
         });
     }
 
+    /** §5.3 freeze / auto-stem state on a track. Fields are LWW; `version`
+        increments per re-render so peers pick the newest stem. Not in the
+        undo history (a render is derived data, not an edit). */
+    void setTrackFreeze(const std::string& trackId, const std::string& stemRef,
+                        int64_t stemStart, int64_t stemLength, double fromOrd,
+                        int64_t version, bool manual)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            const char* keys[] = { "stemRef", "stemStart", "stemLength",
+                                   "fromOrd", "version", "manual" };
+            YInput vals[] = {
+                stemRef.empty() ? yinput_null() : yinput_string(stemRef.c_str()),
+                yinput_float((double) stemStart), yinput_float((double) stemLength),
+                yinput_float(fromOrd), yinput_float((double) version),
+                yinput_bool(manual ? 1 : 0),
+            };
+            YInput freeze = yinput_ymap((char**) keys, vals, 6);
+            ymap_insert(track, txn, "freeze", &freeze);
+        });
+    }
+
+    void clearTrackFreeze(const std::string& trackId)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            ymap_remove(track, txn, "freeze");
+        });
+    }
+
     // ---- plain-data reads / restores (undo engine + inverses) ---------------
 
     /** Whole clip as a plain juce::var; void() if absent. */
@@ -442,6 +470,7 @@ public:
                         sm.ord = (double) s.getProperty("ord", 0.0);
                         const auto ident = juce::JSON::parse(s.getProperty("ident", "{}").toString());
                         sm.name = ident.getProperty("name", "").toString().toStdString();
+                        sm.ownerUserId = s.getProperty("ownerUserId", "").toString().toStdString();
                         if (auto* paramsObj = s.getProperty("params", juce::var()).getDynamicObject())
                             for (const auto& pp : paramsObj->getProperties())
                                 sm.params[pp.name.toString().getIntValue()] = (double) pp.value;
@@ -450,6 +479,16 @@ public:
                         sm.blobVersion = (int64_t) blob.getProperty("version", 0);
                         tm.chain.push_back(std::move(sm));
                     }
+                }
+                const juce::var fr = t.getProperty("freeze", juce::var());
+                if (fr.isObject())
+                {
+                    tm.freeze.stemRef = fr.getProperty("stemRef", "").toString().toStdString();
+                    tm.freeze.stemStart = (int64_t) fr.getProperty("stemStart", 0);
+                    tm.freeze.stemLength = (int64_t) fr.getProperty("stemLength", 0);
+                    tm.freeze.fromOrd = (double) fr.getProperty("fromOrd", 0.0);
+                    tm.freeze.version = (int64_t) fr.getProperty("version", 0);
+                    tm.freeze.manual = (bool) fr.getProperty("manual", false);
                 }
                 model.tracks.push_back(std::move(tm));
             }

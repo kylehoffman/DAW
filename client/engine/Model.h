@@ -28,10 +28,25 @@ struct PluginSlotModel
     std::string id;
     double ord = 0.0;              // chain position (fractional index, C2)
     std::string name;              // from ident JSON
+    std::string ownerUserId;       // who inserted it (§5.3 stem responsibility)
     std::string bundlePath;        // local install location (per-machine)
     std::map<int, double> params;  // paramIndex -> normalized value (CRDT-synced)
     std::string blobRef;           // sha256: asset ref of the opaque state (§5.2)
     int64_t blobVersion = 0;       // LWW version counter
+};
+
+/** §5.3 freeze / auto-stem state (v1 granularity: whole track). The stem is
+    the track's full wet render [stemStart, stemStart+stemLength); when a
+    client substitutes it, clips + chain are replaced by one stem clip and
+    only the (live) mixer applies on top. */
+struct FreezeModel
+{
+    std::string stemRef;      // sha256: asset of the rendered stem; empty = none
+    int64_t stemStart = 0;    // timeline position the stem starts at
+    int64_t stemLength = 0;
+    double fromOrd = 0.0;     // first frozen slot's ord (UI/policy; render is whole-track v1)
+    int64_t version = 0;      // bumped per re-render (LWW)
+    bool manual = false;      // user froze for CPU relief: everyone substitutes
 };
 
 struct TrackModel
@@ -43,6 +58,7 @@ struct TrackModel
     float pan = 0.0f;
     std::vector<ClipModel> clips;
     std::vector<PluginSlotModel> chain; // insert chain, ordered by ord
+    FreezeModel freeze;
 };
 
 struct ProjectModel
