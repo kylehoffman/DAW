@@ -413,9 +413,19 @@ render engine reuses the RT graph code (no forked DSP paths).
   (clips + chain, mixer excluded), debounce, render→upload→CRDT publish
 - [Export.h](client/render/Export.h): master bounce 16/24/32f WAV + m4a
   (AAC via afconvert), per-track stem export
-- Deferred with the P4 UI bundle: freeze button + "owned by X, not
-  installed" read-only slot chip (mechanism proven headless; chain UI
-  doesn't exist yet)
+- ~~Deferred with the P4 UI bundle~~ **P4 UI bundle shipped:**
+  [ChainPanel](client/app/ChainPanel.h) (slot rows with status chips —
+  "owned by X, not installed" / "launching…" / "crashed — Restart" — up to
+  8 live param sliders, add/remove from the scanned catalog, per-track
+  Freeze toggle, Scan action);
+  [PluginRuntime](client/app/PluginRuntime.h) (sandbox lifecycle from the
+  model, param/blob sync both directions, graveyard destruction so the RT
+  thread never sees a dangling proxy); **native plugin editor hosted in
+  the sandbox process** (its own window — full GUI, full crash isolation,
+  no cross-process view remoting), editor lock (`pluginSlot`) on open,
+  blob capture + upload + CRDT repoint on editor close. Track selection
+  via header click. Windows parity + hardware edit-storm test remain the
+  open P4 items.
 
 ### P6 — Persistence, polish, beta
 

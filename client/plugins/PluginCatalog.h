@@ -60,10 +60,11 @@ public:
             for (const auto& v : *list)
             {
                 const auto info = PluginInfo::fromVar(v);
-                // replace any stale entry for the same uid+format
-                std::erase_if(plugins_, [&](const PluginInfo& e) {
-                    return e.uid == info.uid && e.format == info.format;
-                });
+                // replace any stale entry for the same uid+format (C++17)
+                plugins_.erase(std::remove_if(plugins_.begin(), plugins_.end(),
+                    [&](const PluginInfo& e) {
+                        return e.uid == info.uid && e.format == info.format;
+                    }), plugins_.end());
                 plugins_.push_back(info);
             }
         saveCatalog();

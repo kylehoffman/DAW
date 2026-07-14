@@ -223,6 +223,22 @@ public:
         return sendAndAwait("{\"cmd\":\"param\",\"index\":" + juce::String(index)
                             + ",\"value\":" + juce::String(normalized, 8) + "}").isObject();
     }
+    bool setEditorVisible(bool visible)
+    {
+        return sendAndAwait(juce::String("{\"cmd\":\"editor\",\"visible\":")
+                            + (visible ? "true" : "false") + "}").isObject();
+    }
+
+    /** Message thread. Drain pending async events (non-blocking); returns
+        true if the user closed the editor window since the last poll —
+        the blob-capture trigger (§5.2). */
+    bool consumeEditorClosed()
+    {
+        pumpIncoming(0);
+        const bool closed = editorClosed_;
+        editorClosed_ = false;
+        return closed;
+    }
     juce::String getStateB64()
     {
         return sendAndAwait("{\"cmd\":\"getstate\"}").getProperty("reply", "").toString();
@@ -265,31 +281,48 @@ private:
         return readReplyLine(timeoutMs);
     }
 
-    /** Read one JSON line from the child's stdout (skipping non-JSON noise
-        some plugins print). */
+    /** Read one JSON REPLY line from the child's stdout. Skips non-JSON
+        noise some plugins print; async event lines (editorClosed) are
+        captured on the side, never returned as replies. `ready` is the one
+        event launch() awaits, so events with that name pass through. */
     juce::var readReplyLine(int timeoutMs)
     {
         const auto deadline = juce::Time::getMillisecondCounter() + (uint32_t) timeoutMs;
-        juce::String buffered;
         while (juce::Time::getMillisecondCounter() < deadline)
+        {
+            if (const auto v = pumpIncoming(1); v.isObject())
+                return v;
+            if (!child_.isRunning()) return {};
+        }
+        return {};
+    }
+
+    /** Drain available bytes; capture events; return the first non-event
+        JSON object (a reply / the ready event), or void. `sleepMs` throttles
+        the blocking wait inside readReplyLine; 0 = fully non-blocking. */
+    juce::var pumpIncoming(int sleepMs)
+    {
+        while (true)
         {
             char c = 0;
             const int got = child_.readByte(c);
             if (got <= 0)
             {
-                if (!child_.isRunning()) return {};
-                juce::Thread::sleep(1);
+                if (sleepMs > 0) juce::Thread::sleep(sleepMs);
+                return {};
+            }
+            if (c != '\n')
+            {
+                lineBuf_ += juce::String::charToString((juce::juce_wchar) (uint8_t) c);
                 continue;
             }
-            if (c == '\n')
-            {
-                const auto v = juce::JSON::parse(buffered);
-                if (v.isObject()) return v;
-                buffered.clear(); // plugin console noise; keep reading
-            }
-            else buffered += juce::String::charToString((juce::juce_wchar) (uint8_t) c);
+            const auto v = juce::JSON::parse(lineBuf_);
+            lineBuf_.clear();
+            if (!v.isObject()) continue; // plugin console noise
+            const auto event = v.getProperty("event", "").toString();
+            if (event == "editorClosed") { editorClosed_ = true; continue; }
+            return v; // a reply, or the ready event
         }
-        return {};
     }
 
     static inline std::atomic<int> instanceCounter { 0 };
@@ -303,6 +336,8 @@ private:
     uint32_t maxBlock_ = 2048, channels_ = 2;
     int latency_ = 0;
     juce::var paramsInfo_;
+    juce::String lineBuf_;      // partial stdout line across polls
+    bool editorClosed_ = false; // pending async event
     std::atomic<uint64_t> missedBlocks_ { 0 };
     State state_ = State::NotStarted;
 };

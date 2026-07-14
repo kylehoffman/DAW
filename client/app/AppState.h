@@ -6,6 +6,7 @@
 #pragma once
 
 #include "SystemConfig.h"
+#include "PluginRuntime.h"
 #include "../crdt/ProjectDoc.h"
 #include "../crdt/UndoEngine.h"
 #include "../net/SyncSession.h"
@@ -13,6 +14,7 @@
 #include "../engine/Compiler.h"
 #include "../engine/Engine.h"
 #include "../engine/Recorder.h"
+#include "../render/StemService.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <set>
 #include <thread>
@@ -28,7 +30,11 @@ public:
     std::function<void(juce::String)> onToast; // non-blocking notice (lock denials etc.)
 
     explicit AppState(const juce::String& userId)
-        : project(userId.toStdString()), session(project)
+        : project(userId.toStdString()), session(project),
+          catalog(findTool("plugin_scanner"),
+                  juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                      .getChildFile("DAW/plugin-catalog.json")),
+          plugins(catalog, findTool("plugin_host"))
     {
         session.onRemoteChange = [this] {
             resolveAssets();
@@ -41,6 +47,16 @@ public:
         };
         session.onConnected = [this] { reconcileStagedEdits(); };
 
+        // chains resolve to live sandbox proxies (P4)
+        compiler.resolveProcessor = [this](const std::string& slotId) -> engine::RtProcessor* {
+            return plugins.proxy(slotId);
+        };
+        compiler.resolveLatency = [this](const std::string& slotId) {
+            auto* p = plugins.proxy(slotId);
+            return p != nullptr ? p->latencySamples() : 0;
+        };
+        plugins.onProxiesChanged = [this] { recompile(); };
+
         deviceManager.initialiseWithDefaultDevices(2, 2); // inputs for recording (P3)
         monitoring_.store(config.monitorByDefault());     // system setting (§9)
         deviceManager.addAudioCallback(this);
@@ -51,7 +67,21 @@ public:
     {
         stopTimer();
         deviceManager.removeAudioCallback(this);
+        plugins.shutdownAll();
         session.disconnect();
+    }
+
+    /** Dev-tree tool discovery: sibling of the .app bundle's build dir. */
+    static juce::File findTool(const juce::String& name)
+    {
+        const auto exe = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        for (auto dir = exe.getParentDirectory(); dir.getParentDirectory() != dir;
+             dir = dir.getParentDirectory())
+        {
+            const auto candidate = dir.getChildFile(name + "_artefacts/Release/" + name);
+            if (candidate.existsAsFile()) return candidate;
+        }
+        return exe.getSiblingFile(name); // packaged layout: tools beside the app
     }
 
     bool connect(const juce::String& host, int port, const juce::String& projectId)
@@ -60,6 +90,11 @@ public:
         transfers = std::make_unique<net::TransferManager>(
             "http://" + host + ":" + juce::String(port + 1),
             config.assetCacheDir());
+        stems = std::make_unique<render::StemService>(project, cache, *transfers,
+                                                      findTool("plugin_host"));
+        stems->onStemPublished = [this] {
+            juce::MessageManager::callAsync([this] { session.flushLocal(); recompile(); });
+        };
         return session.connect(host, port, projectId, "dev");
     }
 
@@ -145,6 +180,73 @@ public:
     {
         report(undo.redo(), "redo");
         localEdited();
+    }
+
+    // ---- plugin chain (P4 UI): slots, params, editor, chips, freeze ---------
+
+    void scanPlugins()
+    {
+        toast("scanning plugins…");
+        std::thread([this] {
+            catalog.scanAll();
+            juce::MessageManager::callAsync([this] {
+                toast(std::to_string(catalog.plugins().size()) + " plugins in catalog");
+                recompile(); // NotInstalled slots may now resolve
+            });
+        }).detach();
+    }
+
+    void addPlugin(const std::string& trackId, const plugins::PluginInfo& info)
+    {
+        double maxOrd = 0;
+        for (const auto& t : model.tracks)
+            if (t.id == trackId)
+                for (const auto& s : t.chain) maxOrd = std::max(maxOrd, s.ord);
+        project.addPluginSlot(trackId, "s-" + juce::Uuid().toDashedString().substring(0, 8).toStdString(),
+                              info.name.toStdString(), info.vendor.toStdString(), maxOrd + 1);
+        localEdited();
+    }
+
+    void removePlugin(const std::string& trackId, const std::string& slotId)
+    {
+        if (session.isLockedByPeer(slotId)) { toast("locked by " + session.locks().at(slotId)); return; }
+        project.removePluginSlot(trackId, slotId);
+        localEdited();
+    }
+
+    /** Param slider gesture: sandbox + CRDT (peers' engines follow live). */
+    void setPluginParamGesture(const std::string& trackId, const std::string& slotId,
+                               int index, double value)
+    {
+        plugins.setParam(slotId, index, value);
+        project.setPluginParam(trackId, slotId, index, value);
+        session.flushLocal();
+        // no full recompile per tick: the sandbox applies the param directly
+    }
+
+    /** Open the native editor (lives in the sandbox process). Editor lock
+        (§5.2) guards blob-state plugins against concurrent editing. */
+    void openPluginEditor(const std::string& trackId, const std::string& slotId)
+    {
+        if (session.isLockedByPeer(slotId)) { toast("editor locked by " + session.locks().at(slotId)); return; }
+        auto* p = plugins.proxy(slotId);
+        if (p == nullptr) { toast("plugin not running here"); return; }
+        if (session.isConnected()) session.sendLock("acquire", slotId, "pluginSlot");
+        editorTrack_[slotId] = trackId;
+        p->setEditorVisible(true);
+    }
+
+    void restartPlugin(const std::string& slotId)
+    {
+        toast(plugins.restart(slotId, lastBlobB64_[slotId]) ? "plugin restarted"
+                                                            : "restart failed");
+    }
+
+    void freezeTrack(const std::string& trackId, bool freeze)
+    {
+        if (stems == nullptr) { toast("connect to a server to freeze (stems upload)"); return; }
+        if (freeze) stems->requestFreeze(trackId);
+        else { stems->requestUnfreeze(trackId); localEdited(); }
     }
 
     // ---- recording take flow (§4.3): placeholder -> record -> land ----------
@@ -234,6 +336,9 @@ public:
     crdt::UndoEngine undo { project };
     engine::Recorder recorder;
     std::unique_ptr<net::TransferManager> transfers;
+    plugins::PluginCatalog catalog;
+    PluginRuntime plugins;
+    std::unique_ptr<render::StemService> stems;
     engine::ProjectModel model; // last compiled model (paint source)
     engine::SampleCache cache;
     engine::SnapshotExchange exchange;
@@ -251,6 +356,21 @@ private:
     void recompile()
     {
         model = project.toModel();
+        // decorate slots with per-machine install info (never in the CRDT)
+        for (auto& t : model.tracks)
+            for (auto& s : t.chain)
+                s.bundlePath = plugins.bundlePathFor(s).toStdString();
+
+        plugins.syncWithModel(model, sampleRate());
+        plugins.applyModelState(model, [this](const std::string& ref) {
+            juce::MemoryBlock mb;
+            if (transfers != nullptr)
+            {
+                const auto f = transfers->download(juce::String(ref));
+                if (f.existsAsFile()) f.loadFileAsData(mb);
+            }
+            return mb;
+        });
         compiler.compileAndPublish(model);
         notify();
     }
@@ -288,6 +408,40 @@ private:
     void notify()
     {
         if (onModelChanged) onModelChanged();
+    }
+
+    /** Editor closed: capture the opaque state (settle handled host-side),
+        content-address it, repoint the CRDT blob (version+1, LWW §5.2),
+        release the editor lock. */
+    void captureBlobFor(const std::string& slotId)
+    {
+        auto* p = plugins.proxy(slotId);
+        const auto it = editorTrack_.find(slotId);
+        if (p == nullptr || it == editorTrack_.end()) return;
+        const std::string trackId = it->second;
+        editorTrack_.erase(it);
+        if (session.isConnected()) session.sendLock("release", slotId, "pluginSlot");
+
+        const juce::String b64 = p->getStateB64();
+        if (b64.isEmpty() || transfers == nullptr) return;
+        lastBlobB64_[slotId] = b64; // crash-restart restore source
+
+        juce::MemoryOutputStream bytes;
+        juce::Base64::convertFromBase64(bytes, b64);
+        const auto tmp = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                             .getChildFile("blob-" + juce::String(slotId) + ".bin");
+        tmp.replaceWithData(bytes.getData(), bytes.getDataSize());
+        const auto up = transfers->upload(tmp);
+        tmp.deleteFile();
+        if (!up.ok) { toast("blob upload failed"); return; }
+
+        int64_t version = 0;
+        for (const auto& t : model.tracks)
+            for (const auto& s : t.chain)
+                if (s.id == slotId) version = s.blobVersion;
+        plugins.noteBlobApplied(slotId, version + 1); // don't re-apply our own state
+        project.setPluginBlob(trackId, slotId, up.assetRef.toStdString(), version + 1);
+        localEdited();
     }
 
     void toast(const std::string& msg)
@@ -366,6 +520,11 @@ private:
         session.poll();
         session.flushLocal(); // catch any mutation path that forgot to flush
 
+        // plugin sandboxes: health chips + editor-close -> blob capture (§5.2)
+        for (const auto& slotId : plugins.pollHealthAndEditors())
+            captureBlobFor(slotId);
+        if (stems != nullptr) stems->poll(model); // §5.3 auto-stem debounce
+
         // drag-gesture heartbeat: renew well inside the 60 s lease TTL
         if (!gestureClip_.empty() && session.isConnected())
         {
@@ -411,6 +570,8 @@ private:
     std::atomic<bool> monitoring_ { false };
     std::string recordingTrack_, recordingClip_;
     std::set<std::string> downloading_; // in-flight asset downloads (message thread)
+    std::map<std::string, std::string> editorTrack_; // open editor -> its track
+    std::map<std::string, juce::String> lastBlobB64_; // restart restore source
 };
 
 } // namespace daw::app

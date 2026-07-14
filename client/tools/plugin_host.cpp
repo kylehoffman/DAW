@@ -16,6 +16,7 @@
 
 #include "../plugins/PluginShm.h"
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_gui_basics/juce_gui_basics.h>
 #include <fcntl.h>
 #include <semaphore.h>
 #include <sys/mman.h>
@@ -28,6 +29,48 @@ static std::unique_ptr<juce::AudioPluginInstance> plugin;
 static ShmHeader* shm = nullptr;
 static sem_t* reqSem = SEM_FAILED;
 static std::atomic<bool> running { true };
+
+static void reply(const juce::var& v);
+
+// ---- native plugin editor, hosted IN THIS PROCESS (P4 UI) -------------------
+// The editor window lives inside the sandbox: full native GUI, and a GUI
+// crash has the same blast radius as a DSP crash — this process, not the DAW.
+struct EditorWindow : juce::DocumentWindow
+{
+    EditorWindow() : DocumentWindow({}, juce::Colours::black, closeButton) {}
+    void closeButtonPressed() override
+    {
+        setVisible(false);
+        auto* o = new juce::DynamicObject();
+        o->setProperty("event", "editorClosed");
+        reply(juce::var(o)); // client captures the state blob on this event
+    }
+};
+static std::unique_ptr<EditorWindow> editorWindow;
+
+static void setEditorVisible(bool visible)
+{
+    if (visible)
+    {
+        if (editorWindow == nullptr)
+        {
+            auto* editor = plugin->createEditorIfNeeded();
+            if (editor == nullptr) return; // headless plugin: nothing to show
+            editorWindow = std::make_unique<EditorWindow>();
+            editorWindow->setName(plugin->getName());
+            editorWindow->setContentNonOwned(editor, true);
+            editorWindow->setUsingNativeTitleBar(true);
+            editorWindow->centreWithSize(juce::jmax(200, editor->getWidth()),
+                                         juce::jmax(100, editor->getHeight()));
+        }
+        juce::Process::setDockIconVisible(true);
+        editorWindow->setVisible(true);
+        editorWindow->toFront(true);
+        juce::Process::makeForegroundProcess();
+    }
+    else if (editorWindow != nullptr)
+        editorWindow->setVisible(false);
+}
 
 static void audioLoop()
 {
@@ -198,6 +241,13 @@ int main(int argc, char** argv)
             o->setProperty("reply", "ok");
             reply(juce::var(o));
         }
+        else if (cmd == "editor")
+        {
+            setEditorVisible((bool) msg.getProperty("visible", true));
+            auto* o = new juce::DynamicObject();
+            o->setProperty("reply", "ok");
+            reply(juce::var(o));
+        }
         else if (cmd == "quit")
         {
             running.store(false);
@@ -210,6 +260,12 @@ int main(int argc, char** argv)
     sem_post(reqSem); // wake the audio loop so it can observe the stop
     audio.join();
     sem_close(reqSem);
+    if (editorWindow != nullptr)
+    {
+        editorWindow->clearContentComponent();
+        if (auto* e = plugin->getActiveEditor()) delete e;
+        editorWindow.reset();
+    }
     plugin->releaseResources();
     plugin.reset();
     return 0;

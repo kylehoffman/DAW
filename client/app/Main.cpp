@@ -6,6 +6,7 @@
 
 #include "AppState.h"
 #include "ArrangementView.h"
+#include "ChainPanel.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 
 namespace daw::app
@@ -17,11 +18,15 @@ class MainComponent : public juce::Component,
 public:
     MainComponent(const juce::String& userId, const juce::String& host, int port,
                   const juce::String& projectId)
-        : state(userId), arrangement(state)
+        : state(userId), arrangement(state), chainPanel(state)
     {
         state.onModelChanged = [this] {
             arrangement.repaint();
+            chainPanel.refresh();
             refreshStatus();
+        };
+        arrangement.onTrackSelected = [this](const std::string& trackId) {
+            chainPanel.setSelectedTrack(trackId);
         };
         state.onToast = [this](const juce::String& msg) {
             toastText = msg;
@@ -64,6 +69,7 @@ public:
             addAndMakeVisible(b);
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
+        addAndMakeVisible(chainPanel);
         status.setJustificationType(juce::Justification::centredRight);
         setSize(1100, 620);
 
@@ -88,6 +94,7 @@ public:
         bar.removeFromLeft(6);
         monitorButton.setBounds(bar.removeFromLeft(90));
         status.setBounds(bar);
+        chainPanel.setBounds(r.removeFromRight(ChainPanel::kWidth));
         arrangement.setBounds(r);
     }
 
@@ -129,6 +136,7 @@ private:
 
     AppState state;
     ArrangementView arrangement;
+    ChainPanel chainPanel;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
     juce::TextButton recordButton { "Rec" }, monitorButton { "Monitor" };
     juce::Label status;

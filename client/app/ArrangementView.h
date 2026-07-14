@@ -16,6 +16,8 @@ public:
     static constexpr int kTrackHeight = 64;
     static constexpr int kHeaderWidth = 140;
 
+    std::function<void(const std::string&)> onTrackSelected; // header click
+
     explicit ArrangementView(AppState& s) : state(s)
     {
         startTimerHz(30); // playhead animation
@@ -92,6 +94,11 @@ public:
         const int row = e.y / kTrackHeight;
         if (row < 0 || row >= (int) state.model.tracks.size()) return;
         const auto& t = state.model.tracks[(size_t) row];
+        if (e.x < kHeaderWidth) // header click selects (chain panel target)
+        {
+            if (onTrackSelected) onTrackSelected(t.id);
+            return;
+        }
         for (const auto& c : t.clips)
             if (clipRect(c, row * kTrackHeight).contains(e.getPosition()))
             {
