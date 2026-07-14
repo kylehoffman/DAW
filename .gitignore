@@ -1,0 +1,6 @@
+.DS_Store
+node_modules/
+spikes/engine/build/
+client/build/
+client/vendor/y-crdt/target/
+server/*.oplog

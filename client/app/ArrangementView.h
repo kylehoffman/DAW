@@ -1,0 +1,162 @@
+// Minimal P1 arrangement editor: track rows, draggable clip blocks, a
+// playhead, and peer presence cursors. Drop a .wav on a row to add a clip.
+#pragma once
+
+#include "AppState.h"
+#include <juce_gui_basics/juce_gui_basics.h>
+
+namespace daw::app
+{
+
+class ArrangementView : public juce::Component,
+                        public juce::FileDragAndDropTarget,
+                        private juce::Timer
+{
+public:
+    static constexpr int kTrackHeight = 64;
+    static constexpr int kHeaderWidth = 140;
+
+    explicit ArrangementView(AppState& s) : state(s)
+    {
+        startTimerHz(30); // playhead animation
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colour(0xff1d2126));
+
+        int y = 0;
+        for (const auto& t : state.model.tracks)
+        {
+            const juce::Rectangle<int> row(0, y, getWidth(), kTrackHeight);
+            g.setColour(juce::Colour(0xff272c33));
+            g.fillRect(row.withTrimmedBottom(1));
+
+            g.setColour(juce::Colour(0xff323942));
+            g.fillRect(0, y, kHeaderWidth, kTrackHeight - 1);
+            g.setColour(juce::Colours::white.withAlpha(0.85f));
+            g.setFont(13.0f);
+            g.drawText(t.id, 10, y, kHeaderWidth - 16, kTrackHeight, juce::Justification::centredLeft);
+
+            for (const auto& c : t.clips)
+            {
+                const auto r = clipRect(c, y);
+                const bool dragging = draggingClip == c.id;
+                const bool placeholder = state.cache.get(c.assetRef) == nullptr;
+                g.setColour(placeholder ? juce::Colour(0xff5a5245)
+                                        : juce::Colour(dragging ? 0xff5a8fd6 : 0xff3f6ea5));
+                g.fillRoundedRectangle(r.toFloat(), 4.0f);
+                g.setColour(juce::Colours::white.withAlpha(0.8f));
+                g.setFont(11.0f);
+                g.drawText(placeholder ? c.id + " (no asset)" : c.id,
+                           r.reduced(6, 2), juce::Justification::topLeft);
+            }
+            y += kTrackHeight;
+        }
+
+        // peer presence cursors
+        for (const auto& [userId, peer] : state.session.peers())
+        {
+            const auto cursor = peer.lastMessage.getProperty("cursor", juce::var());
+            if (!cursor.isObject()) continue;
+            const auto trackId = cursor.getProperty("trackId", "").toString().toStdString();
+            const auto sample = (int64_t) (double) cursor.getProperty("tick", 0.0);
+            const int row = trackRowIndex(trackId);
+            if (row < 0) continue;
+            const int x = kHeaderWidth + (int) (sample / samplesPerPixel);
+            const auto colour = juce::Colour::fromString("ff" + peer.color.substring(1));
+            g.setColour(colour);
+            g.fillRect(x, row * kTrackHeight, 2, kTrackHeight);
+            g.setFont(10.0f);
+            g.drawText(userId, x + 4, row * kTrackHeight + 2, 100, 12, juce::Justification::left);
+        }
+
+        // playhead
+        const int px = kHeaderWidth
+                       + (int) (state.engine.transport().position.load() / samplesPerPixel);
+        g.setColour(juce::Colours::white);
+        g.fillRect(px, 0, 1, getHeight());
+    }
+
+    // ---- clip drag ------------------------------------------------------------
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        draggingClip.clear();
+        const int row = e.y / kTrackHeight;
+        if (row < 0 || row >= (int) state.model.tracks.size()) return;
+        const auto& t = state.model.tracks[(size_t) row];
+        for (const auto& c : t.clips)
+            if (clipRect(c, row * kTrackHeight).contains(e.getPosition()))
+            {
+                draggingClip = c.id;
+                draggingTrack = t.id;
+                dragOriginStart = c.start;
+                return;
+            }
+        // click on empty lane: seek + share cursor
+        const auto sample = xToSample(e.x);
+        state.engine.transport().seek(sample);
+        state.sendCursor(t.id, sample);
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (draggingClip.empty()) return;
+        const int64_t newStart = dragOriginStart
+                                 + (int64_t) (e.getDistanceFromDragStartX() * samplesPerPixel);
+        state.moveClip(draggingTrack, draggingClip, newStart);
+        state.sendCursor(draggingTrack, std::max<int64_t>(0, newStart));
+    }
+
+    void mouseUp(const juce::MouseEvent&) override { draggingClip.clear(); repaint(); }
+
+    // ---- file drop = add clip ---------------------------------------------------
+    bool isInterestedInFileDrag(const juce::StringArray& files) override
+    {
+        for (const auto& f : files)
+            if (f.endsWithIgnoreCase(".wav") || f.endsWithIgnoreCase(".aif")
+                || f.endsWithIgnoreCase(".aiff") || f.endsWithIgnoreCase(".flac"))
+                return true;
+        return false;
+    }
+
+    void filesDropped(const juce::StringArray& files, int x, int y) override
+    {
+        const int row = y / kTrackHeight;
+        if (row < 0 || row >= (int) state.model.tracks.size()) return;
+        state.addClipFromFile(state.model.tracks[(size_t) row].id,
+                              juce::File(files[0]), xToSample(x));
+    }
+
+private:
+    juce::Rectangle<int> clipRect(const engine::ClipModel& c, int rowY) const
+    {
+        return { kHeaderWidth + (int) (c.start / samplesPerPixel), rowY + 6,
+                 std::max(24, (int) (c.length / samplesPerPixel)), kTrackHeight - 13 };
+    }
+
+    int trackRowIndex(const std::string& trackId) const
+    {
+        for (size_t i = 0; i < state.model.tracks.size(); ++i)
+            if (state.model.tracks[i].id == trackId) return (int) i;
+        return -1;
+    }
+
+    int64_t xToSample(int x) const
+    {
+        return std::max<int64_t>(0, (int64_t) ((x - kHeaderWidth) * samplesPerPixel));
+    }
+
+    void timerCallback() override
+    {
+        if (state.engine.transport().playing.load()) repaint();
+    }
+
+    AppState& state;
+    double samplesPerPixel = 1200.0; // ~40 px/sec at 48k
+    std::string draggingClip, draggingTrack;
+    int64_t dragOriginStart = 0;
+};
+
+} // namespace daw::app

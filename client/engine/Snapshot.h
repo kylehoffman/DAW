@@ -1,0 +1,66 @@
+// C1 engine snapshot (docs/contracts/C1-engine-snapshot.md).
+// Immutable after publish, self-contained, readable with zero allocation.
+#pragma once
+
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace daw::engine
+{
+
+// Stable handle to cached, memory-resident (P1) sample data. The snapshot
+// holds shared ownership so the buffer outlives every snapshot referencing
+// it; the RT thread only ever reads the raw pointer, never copies the
+// shared_ptr (C1 invariant 4).
+using AudioSource = std::shared_ptr<const juce::AudioBuffer<float>>;
+
+struct FadeSpec
+{
+    int64_t lengthSamples = 0; // 0 = no fade; linear for P1
+};
+
+struct ClipInstance
+{
+    AudioSource source;        // owned by snapshot (C1 invariant 2)
+    int64_t startSample = 0;   // timeline position
+    int64_t offset = 0;        // into source
+    int64_t length = 0;        // samples on the timeline
+    float gain = 1.0f;         // linear
+    FadeSpec fadeIn, fadeOut;
+};
+
+struct TrackNode
+{
+    float gain = 1.0f;         // linear
+    float pan = 0.0f;          // -1..+1, equal-power
+    std::vector<ClipInstance> clips; // sorted by startSample at compile time
+};
+
+// Lifetime accounting (reclamation tests + leak telemetry). Construction and
+// deletion happen only on the message thread, so relaxed atomics suffice.
+struct SnapshotCounters
+{
+    static inline std::atomic<int64_t> live { 0 };
+};
+
+struct Snapshot
+{
+    Snapshot() { SnapshotCounters::live.fetch_add(1, std::memory_order_relaxed); }
+    ~Snapshot() { SnapshotCounters::live.fetch_sub(1, std::memory_order_relaxed); }
+    Snapshot(const Snapshot&) = delete;
+    Snapshot& operator=(const Snapshot&) = delete;
+
+    uint64_t version = 0;
+    double sampleRate = 48000.0;
+    float masterGain = 1.0f;
+    std::vector<TrackNode> tracks;
+
+    // loop region (transport structure is project state; play/stop is local)
+    bool loopEnabled = false;
+    int64_t loopStart = 0, loopEnd = 0;
+};
+
+} // namespace daw::engine

@@ -1,0 +1,389 @@
+# Collaborative DAW — Development Plan
+
+Companion to [PLAN.md](PLAN.md). PLAN.md is the **what and why** (product
+scope, architecture, resolved decisions); this document is the **when and
+in what order** — how to sequence the build for maximum efficiency and the
+best odds of a good outcome. Section references (§) point into PLAN.md.
+
+Assumed team: 2–3 experienced developers (the plan degrades gracefully to
+solo — parallel tracks become sequential, ordering within tracks holds).
+
+---
+
+## 1. Sequencing strategy
+
+Five principles drive the ordering. Everything else in this document is a
+consequence of these.
+
+1. **Kill the two existential risks first, in parallel.** The unknowns
+   that could invalidate the architecture are (a) plugin hosting reality
+   (drives the C++/JUCE vs Rust fork, §10) and (b) whether the CRDT schema
+   (§2.4) actually merges well under realistic edit patterns (drives
+   Yjs vs Automerge). They share zero code, so they are two concurrent
+   throwaway spikes, not a sequence.
+
+2. **Walking skeleton before feature depth.** The riskiest *integration*
+   in the system is: remote CRDT ops → state layer → engine-snapshot
+   compile → atomic swap → glitch-free RT playback, all while a
+   collaborator hammers edits. Build the thinnest end-to-end version of
+   exactly that path before investing in recording, plugins, or UI polish.
+   A deep single-user engine (the original M0) that later fails to
+   integrate with sync is the expensive failure mode; a thin two-user
+   skeleton fails cheap and early.
+
+3. **Parallelize via frozen interface contracts, not shared code.** Three
+   contracts, versioned from the end of Phase 0, let the engine, sync, and
+   UI tracks proceed independently:
+   - **C1 — Engine snapshot format**: state layer → RT engine (§2.1)
+   - **C2 — Op/wire schema**: client ↔ server (ops, presence, locks)
+   - **C3 — Asset API**: content-addressed blob store (upload, chunk,
+     resume, dedupe)
+
+4. **Build shared machinery once, early, where retrofit is expensive.**
+   Two deliberate pull-forwards from PLAN.md's milestone order:
+   - **Per-user undo machinery** (§7.3) moves from M5 to Phase 2. Undo
+     requires every op type to define a selective inverse. Doing that when
+     the op vocabulary has ~6 entries is a design task; doing it after 30
+     op types exist is an audit-and-retrofit slog. The *mechanism* lands
+     early; only the UX polish stays late.
+   - **One offline render engine** powers freeze-from-slot, peer stems
+     (§5.3), and .wav/.m4a export (§6). PLAN.md already notes these are
+     the same mechanism — so they are built as one phase (Phase 5), not
+     spread across M4 and M6.
+
+5. **Both platforms honest from day one, parity deferred deliberately.**
+   Primary development on macOS, but Windows CI (build + smoke) from
+   Phase 1. Device I/O (ASIO/WASAPI) and plugin hosting differ enough that
+   a late port is a hidden second project. Full Windows parity is an exit
+   criterion of Phase 4, not Phase 6.
+
+---
+
+## 2. Phase map
+
+```
+        ┌─ P0-E Engine spike (JUCE) ──┐
+        │                             ├─ G0 ─► P1 Walking skeleton ─┬─► P2 Locks + undo core ──┐
+        └─ P0-S Sync spike (headless)─┘        (two clients, one    │                          ├─► P4 Plugins ─► P5 Render path ─► P6 Persistence,
+                                                server, audio out)  └─► P3 Recording + assets ─┘    (sandbox,      (freeze, stems,     polish, beta
+                                                                         (parallel with P2)         params, blobs)  export)
+```
+
+| Phase | Name | Depends on | Can overlap with | PLAN.md milestones absorbed |
+|---|---|---|---|---|
+| P0 | De-risking spikes | — | (E and S run in parallel) | parts of M0, M1 |
+| P1 | Walking skeleton | G0 | — | M1 core |
+| P2 | Locks + undo core | P1 | P3 | M2 (locks), M5 (undo mechanism) |
+| P3 | Recording + assets | P1 | P2 | M0 (record/monitor), M2 (assets) |
+| P4 | Plugins | P2 + P3 | P6-snapshot work | M3 |
+| P5 | Render path | P4 | P6-snapshot work | M4 + export half of M6 |
+| P6 | Persistence, polish, beta | P5 (fully); snapshot/version work only needs P1 | — | M5 (UX), M6 remainder |
+
+Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
+(parallel) ~6–8 wk · P4 ~8–10 wk · P5 ~4–6 wk · P6 ~6–8 wk.
+
+---
+
+## 3. Phases in detail
+
+> **Status:** P1 complete — walking skeleton green. A C++/JUCE client and a
+> JS peer edit one shared project live through the real sync server, with
+> local audio playback on each side. See [P1 exit-criteria evidence](#p1-exit-criteria-status)
+> below.
+>
+> P0 closed earlier ([sync](spikes/sync/FINDINGS.md),
+> [engine](spikes/engine/FINDINGS.md)); Gate **G0 closed**: CRDT = Yjs
+> (client uses [yrs](client/vendor/y-crdt) — the wire-compatible Rust port —
+> via its C FFI), engine = C++/JUCE, UI shell = JUCE-native, contracts
+> C1/C2/C3 versioned ([docs/contracts](docs/contracts/README.md)). Two
+> non-blocking follow-ups carried forward: (1) re-run `engine_spike` on a
+> real interface for §4.2 latency (needed by P3), (2) edit-storm-under-
+> playback stress needs a real audio device to be meaningful — the
+> allocation-free render path is proven in [engine_tests](client/tests/engine_tests.cpp)
+> test 4, but a live storm+playback overrun test wants hardware.
+> **Next: P2 (locks + undo core) ∥ P3 (recording/monitoring).**
+
+### P0 — De-risking spikes (parallel, throwaway-permitted)
+
+Two independent tracks. Code quality does not matter; answers do. Neither
+track blocks the other.
+
+**P0-E · Engine spike (JUCE)**
+- Device I/O via `AudioDeviceManager`; multitrack playback of audio files
+- Proof of the snapshot-swap pattern: mutate a toy project model on a
+  message thread, atomic-swap immutable snapshots into the RT callback,
+  verify no locks/allocation in the callback (instrumented)
+- Host VST3 + AU in-process; **test against a Neural DSP Archetype
+  plugin** (named requirement, §5.2): capture/restore full state via
+  `getState`/`setState`, enumerate numeric params, measure blob sizes and
+  capture cost (informs debounce policy)
+- Measure round-trip input latency on a real interface; sanity-check
+  latency-compensation math
+
+**P0-S · Sync spike (headless, language-agnostic)**
+- Implement the §2.4 schema in Yjs (and Automerge if Yjs shows cracks)
+- Two+ simulated clients over a trivial relay: concurrent clip moves,
+  track reorder, param streams; partition/offline/rejoin scenarios
+- Replay recorded op traces at exaggerated rates; measure op sizes,
+  doc growth, merge correctness
+- Prototype author-tagged ops + one selective-inverse undo case (proves
+  the §7.3 undo design before we commit to it in P2)
+
+**Gate G0 — decisions locked before P1 starts:**
+1. Engine language: C++/JUCE vs Rust (recommendation §10: JUCE unless the
+   spike surprises)
+2. CRDT library: Yjs vs Automerge
+3. UI shell: JUCE-native vs web-shell over native engine (coupled to #1)
+4. Contracts C1/C2/C3 drafted and versioned
+
+### P1 — Walking skeleton
+
+**Goal:** the smallest thing that *is* the product — two machines, one
+server, one shared project, both playing audio locally. Everything not on
+that path is cut.
+
+- **Engine:** playback-only graph (audio clips from disk, clip gain, track
+  gain/pan, master bus), production-quality snapshot compiler + swap +
+  retired-snapshot return queue (§2.1), disk-streaming worker
+- **Server:** single service — WebSocket relay, durable op log, late-join
+  catch-up, project membership/auth skeleton (§2.2)
+- **Client state layer:** CRDT replica wired to op log and to the snapshot
+  compiler; offline editing + reconnect merge
+- **UI:** minimal arrangement view — track list, clip blocks, move/trim,
+  transport (play/stop/loop); presence cursors + selections (ephemeral
+  channel, §3.2)
+- **Cross-cutting (starts here, never stops):** RT-safety asserts
+  (allocation/lock detection in debug callbacks), callback-budget
+  telemetry, CI on macOS + Windows, deterministic sync replay tests
+
+**Exit criteria (all measurable):**
+- Two machines edit the same arrangement live; edits visible <250 ms on a
+  normal connection
+- Kill the server mid-session → both clients keep editing → reconnect
+  converges to identical state (hash-verified)
+- An "edit storm" script (hundreds of remote ops/sec) causes **zero** RT
+  callback overruns during playback
+- A third client can join late and reach identical state from the op log
+
+<a id="p1-exit-criteria-status"></a>
+**P1 exit-criteria status:**
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Two clients edit one arrangement live | ✅ | [`sync_e2e`](client/tests/sync_e2e.cpp) — C++ client ↔ JS peer via the real server: ops both ways, presence, cross-author edits, merged doc renders audio. `run_e2e.sh` |
+| Server killed mid-session → reconnect converges (hash-verified) | ✅ | server [integration.test.ts](server/test/integration.test.ts): "offline edits merge on reconnect" + "op log survives server restart", canonical-JSON compared |
+| Late joiner reaches identical state from op log alone | ✅ | integration.test.ts: "late joiner converges from op log alone (originals gone)" |
+| Edit storm → zero RT overruns during playback | ⚠️ partial | render path proven allocation-free under 50k-publish storm ([engine_tests](client/tests/engine_tests.cpp) test 4); live storm+playback overrun test deferred to real-hardware pass (see status note) |
+| Cross-language wire compatibility (C++ yrs ↔ JS Yjs) | ✅ *(added)* | [`crdt_tests`](client/tests/crdt_tests.cpp) + [interop.mjs](server/test/interop.mjs): int64/float/string/null fields, nested maps, moves, removals, convergence both ways |
+
+**What shipped (file map):**
+- Client CRDT layer: [YrsDoc.h](client/crdt/YrsDoc.h) (RAII over yffi),
+  [ProjectDoc.h](client/crdt/ProjectDoc.h) (§2.4 schema mirror + `toModel()`)
+- Client net layer: [WsClient.h](client/net/WsClient.h) (RFC 6455 over
+  `StreamingSocket`), [SyncSession.h](client/net/SyncSession.h) (C2 handshake,
+  ops/presence, state-vector flush)
+- App: [AppState.h](client/app/AppState.h) (CRDT↔sync↔engine wiring +
+  audio device callback), [ArrangementView.h](client/app/ArrangementView.h)
+  (track rows, draggable clips, playhead, peer cursors),
+  [Main.cpp](client/app/Main.cpp) (transport, add-track, file-drop)
+- Engine core (P1 earlier): [engine/](client/engine/) — C1 snapshots,
+  hazard-pointer exchange, RT render graph
+- Server (P1 earlier): [server/src/](server/src/) — WS relay, durable op log,
+  catch-up
+
+### P2 — Locks + undo core *(parallel with P3)*
+
+Mostly server + state-layer + UI work; pairs naturally with the
+engine-heavy P3 for a split team.
+
+- Server-authoritative lock lease: implicit acquire on gesture start,
+  heartbeat renewal, 1-minute expiry, release on gesture end (§3.1)
+- Lock UX: holder-colored clip badges, non-blocking denial toast
+- Full non-destructive clip editing: split/join, fades/crossfades, slip —
+  each new op type ships with its **selective inverse** (checklist rule
+  from here on)
+- Per-user undo engine: author-tagged op log, selective inverse
+  application, lock-collision surfacing (§7.3); transient stack with
+  local spill
+- Offline edits to lockable objects: staging + apply-if-free-on-reconnect
+  + conflict surfacing (§2.2)
+
+**Exit criteria:** simultaneous edits on different clips of one track work
+unrestricted; a client killed mid-drag frees its lock in ≤60 s; Cmd+Z
+reverts only your own edits, correctly interleaved with a collaborator's;
+fuzz test — N replicas, random ops + random partitions — always converges.
+
+### P3 — Recording + assets *(parallel with P2)*
+
+Engine-heavy; also delivers the asset store that P4 (plugin blobs) and P5
+(stems) require.
+
+- **Asset store (contract C3):** content-addressed (BLAKE3), chunked,
+  resumable up/download, dedupe; server side + client transfer manager
+- Multitrack simultaneous recording (audio + basic MIDI capture), punch
+  in/out; loop-record take *capture* (comping UX deferred to P6)
+- Automatic recording latency compensation from reported device latencies;
+  buffer-size ↔ latency surfaced in system settings (§4.2)
+- **LIVE monitoring** per-track toggle, local-only, monitoring path skips
+  PDC lookahead (§4.4); presence "monitoring/recording" badge
+- Take flow: local record → placeholder clip for peers ("recording… /
+  syncing…") → background upload → playable on arrival (§4.3)
+- Settings model split lands here as *plumbing*: project settings in the
+  CRDT doc, system settings in a local config file (§9) — UI polish later
+
+**Exit criteria:** guitar tracked through an interface lands
+sample-aligned (loopback test within ±1 ms); peer sees placeholder become
+playable without interaction; upload survives client restart mid-transfer;
+identical file re-recorded elsewhere does not re-upload (dedupe proof).
+
+### P4 — Plugins
+
+The hard middle. Needs P2 (editor locks) and P3 (asset store for blobs).
+
+- Out-of-process plugin scanner first (top crash source, §5.1)
+- **Sandboxed hosting** (per-plugin or per-vendor process, shared-memory
+  audio bridge): the in-process spike code from P0-E does not ship;
+  "crashed — restart" chip on plugin death, session and locks unaffected
+- Numeric param sync via CRDT + automation lanes with touch/latch/write
+  (§4.6); param edits drive engine snapshots live
+- Opaque blob pipeline: debounced capture (editor close, gesture end,
+  rolling timer), version counter + LWW, content-addressed storage,
+  **plugin-editor lock** on blob-state plugins (§5.2)
+- Full plugin-delay compensation across arbitrary routing
+- Host abstraction keeps a seam for a future CLAP backend (§5.1)
+- **Windows parity is an exit criterion here**: ASIO device I/O, VST3
+  hosting, sandbox process model verified on Windows
+
+**Exit criteria:** Archetype state set on machine A is bit-identical after
+restore on machine B; `kill -9` on a plugin sandbox glitches only that
+track and recovers via chip; automation renders identically on both
+machines; 50-instance session stays within callback budget.
+
+### P5 — Render path (freeze · stems · export)
+
+One offline faster-than-real-time render engine on the worker pool, then
+three thin features on top of it:
+
+1. **Freeze-from-slot** ("frozen tail" from slot N onward, §5.3) — the
+   universal mechanism, also the CPU-relief feature for everyone
+2. **Auto-stems for non-owners:** owner's client watches for state/content
+   changes upstream of an unavailable plugin, debounced re-render, stem
+   upload; non-owner engine substitutes the stem for the chain segment;
+   "owned by X, not installed" read-only slot UI (§5.3)
+3. **Export:** .wav (16/24/32f) + .m4a bounce, stem export per track/bus
+   (§6)
+
+**Exit criteria:** user without the plugin hears the owner's tone,
+including with the owner offline; owner tweaks a knob → peer's stem
+updates without either user doing anything; offline bounce of the demo
+project is sample-identical across two machines holding the same assets;
+render engine reuses the RT graph code (no forked DSP paths).
+
+### P6 — Persistence, polish, beta
+
+Snapshot/version-history work only depends on P1 — it is the designated
+**slack-filler**: whichever developer is blocked during P4/P5 pulls it
+forward.
+
+- Save snapshots: autosave (5 min / ~20 edits, project-configurable) +
+  Cmd/Ctrl+S by any collaborator; version history browse, track/clip-level
+  diff, restore-as-copy (§7.2)
+- Undo UX finish: configurable depth, polished lock-collision prompts
+- MIDI editing: piano roll, MPE, MIDI learn, clock/MTC out (§4.5)
+- Comping UX over the take lanes captured in P3
+- Track soft-cap warning (§8); settings UI finish; loudness-normalized
+  export presets if time allows (v1.x otherwise)
+- **Hardening:** sync fuzz + chaos suite (server kills, packet loss, clock
+  skew) in CI; plugin compatibility matrix across top ~30 commercial
+  plugins; performance passes (large sessions, long sessions, slow disks)
+- **Closed beta with real bands**, telemetry + crash reporting, feedback
+  loop
+
+**Exit criteria:** a band of 3 produces a real song start-to-finish —
+tracking, editing, mixing with mixed plugin ownership, export — with zero
+data loss and no session-killing crash.
+
+---
+
+## 4. Deliberate deviations from PLAN.md §11 milestones
+
+| Change | Rationale |
+|---|---|
+| M0 (solo engine) and M1 (sync core) merged into parallel spikes + walking skeleton | The integration of sync with the RT engine is the top risk; sequential M0→M1 discovers it latest. Parallel spikes discover it earliest for the same effort. |
+| Undo mechanism pulled from M5 into P2 | Selective inverses must exist per op type; cheapest when the op vocabulary is small. Retrofit cost grows with every op added. |
+| M4 (stems) and export half of M6 merged into P5 | PLAN.md §5.3/§6 already observe they share one render engine. Building it once avoids a forked DSP path. |
+| Recording (was M0) moved after the skeleton (P3) | Recording is deep engine work with no sync-risk information in it; it parallelizes cleanly against lock work instead of gating everything. |
+| Windows parity gated at P4, CI from P1 | Late platform ports of device I/O + plugin hosting are a hidden second project. |
+
+None of these change *scope* — every M0–M6 deliverable appears exactly
+once in P0–P6 (traceability table in §2).
+
+---
+
+## 5. Parallelization guide
+
+**3 developers (ideal):**
+- P0: dev A+B on engine spike, dev C on sync spike
+- P1: A engine, B server+state layer, C UI shell
+- P2 ∥ P3: C+B on locks/undo, A on recording; B builds asset store
+- P4: A sandbox+hosting, B param/blob sync, C automation UI + editor locks
+- P5: A render engine, B stem pipeline, C export UI → C starts P6
+  snapshots early
+- P6: all converge on polish + beta
+
+**Solo developer:** run P0-S first (a week of headless prototyping),
+then P0-E, then phases in numeric order with P2 before P3. The contracts
+still matter — they keep the codebase decoupled even without a team.
+
+**Standing rule:** blocked on a review/decision/hardware? Pull P6
+snapshot/version-history work forward — it depends only on P1 and touches
+no contested code.
+
+---
+
+## 6. Cross-cutting engineering practices (from P1, non-negotiable)
+
+- **RT-safety enforcement in CI**, not convention: debug builds assert on
+  allocation, locking, or syscalls inside the audio callback; telemetry
+  counts callback-budget overruns in every test run (guards §1 principle 1)
+- **Deterministic sync testing:** every bug becomes a recorded op trace in
+  the replay suite; property-based convergence fuzzing (random ops,
+  partitions, reorderings → all replicas hash-identical) runs in CI
+- **Golden-file DSP tests:** render fixtures, compare sample-exact;
+  protects both the RT and offline render paths (which share code, §P5)
+- **Contracts C1/C2/C3 are versioned artifacts** with compatibility tests;
+  a contract change is a reviewed event, not a drive-by edit
+- **Every op type ships with:** a selective inverse (undo), a schema
+  version note, and a replay-test case — enforced by checklist from P2
+
+---
+
+## 7. Risk register
+
+| Risk | Phase where retired | Mitigation |
+|---|---|---|
+| JUCE vs Rust wrong call | P0 (G0) | Spike before committing; sync layer stays language-agnostic either way |
+| CRDT merge semantics fail realistic edits | P0-S | Trace replay + partition tests before schema freeze |
+| Sync integration glitches RT audio | P1 | Walking skeleton + edit-storm exit criterion |
+| Undo unimplementable over CRDT | P0-S / P2 | One inverse proven in spike; machinery early while op set is small |
+| Plugin blob capture unreliable (size, cost, timing) | P0-E / P4 | Measured on Archetype in spike; debounce policy from data |
+| Plugin crashes kill collaborative sessions | P4 | Sandbox before plugin GA; kill-test in exit criteria |
+| Stems drift from live state | P5 | Owner-side change-watch + debounced re-render; staleness surfaced in UI |
+| Windows port surprises | P1→P4 | CI from P1, parity gate at P4 |
+| Lock UX feels heavier than solo DAW | P2 | Implicit gesture-based locks, toasts not modals; beta feedback loop |
+
+---
+
+## 8. Decision gates
+
+| Gate | When | Decides | Decider input |
+|---|---|---|---|
+| **G0** | end P0 | language, CRDT lib, UI shell, contracts v1 | spike findings |
+| **G1** | end P1 | skeleton exit criteria met → invest in depth | edit-storm + reconnect metrics |
+| **G2** | end P4 | plugin model viable at scale → build stems on it | compat matrix, sandbox stability |
+| **G3** | end P6 | beta exit → public v1 scope | band feedback, crash/data-loss telemetry |
+
+Open questions from PLAN.md §13 map onto gates: engine language and CRDT
+library close at G0; stem granularity beyond "freeze from first missing
+slot" and CLAP timing are reviewed at G2; MIDI note-level concurrency,
+comments schema, and loudness presets are G3/v1.x calls.
