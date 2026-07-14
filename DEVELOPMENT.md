@@ -95,7 +95,11 @@ Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
 > Deferred from P4: Windows parity (no Windows machine available),
 > automation lanes (touch/latch/write), plugin editor GUI in the sandbox,
 > and app-level chain UI (engine/state layers are fully wired and tested
-> headless). Previous phase status below.
+> headless).
+>
+> **P3 loopback criterion now closed too** (physical patch verified):
+> residual −0.68 ms, deterministic — all four P3 exit criteria ✅.
+> Previous phase status below.
 >
 > ~~**Status:** P3 code-complete~~ — recording + assets green (see
 > [P3 exit-criteria evidence](#p3-exit-criteria-status)); the ±1 ms
@@ -280,7 +284,7 @@ identical file re-recorded elsewhere does not re-upload (dedupe proof).
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| Sample-aligned tracking (loopback ±1 ms) | ⏳ pending hardware patch | compensation math + wiring done ([Recorder.h](client/engine/Recorder.h) `compensatedClipStart`, applied at punch-out in [AppState.h](client/app/AppState.h)); Scarlett reported latencies captured (in 648 + out 538 samples @ 44.1 kHz = 26.89 ms). Verification = 60 s with line-out patched to input 2 |
+| Sample-aligned tracking (loopback ±1 ms) | ✅ | [loopback_probe](client/tests/loopback_probe.cpp) on the physically patched Scarlett Solo (out L → in 2): measured RT 1156 samples vs 1186 reported → residual **−30 samples (−0.68 ms)**, spread 0 across 11 clicks (fully deterministic). Compensation wiring: [Recorder.h](client/engine/Recorder.h) `compensatedClipStart`, applied at punch-out in [AppState.h](client/app/AppState.h) |
 | Peer sees placeholder become playable, no interaction | ✅ | [transfer_tests](client/tests/transfer_tests.cpp) §5: peer renders silence on the placeholder, then hears the take after the background download lands |
 | Upload survives client restart mid-transfer | ✅ | client abort-and-resume ([transfer_tests](client/tests/transfer_tests.cpp) §3) + server-restart chunk survival ([assets.test.ts](server/test/assets.test.ts)) |
 | Identical file re-recorded elsewhere doesn't re-upload | ✅ | dedupe short-circuit at init, 0 chunks sent (both suites) |

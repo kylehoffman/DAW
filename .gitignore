@@ -4,3 +4,4 @@ spikes/engine/build/
 client/build/
 client/vendor/y-crdt/target/
 server/*.oplog
+build/

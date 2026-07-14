@@ -202,3 +202,13 @@ target_link_libraries(budget_bench PRIVATE
   juce::juce_events
   juce::juce_recommended_config_flags
 )
+
+# ---- loopback alignment probe (P3 exit criterion; needs physical patch) -------
+juce_add_console_app(loopback_probe PRODUCT_NAME "loopback_probe")
+target_sources(loopback_probe PRIVATE tests/loopback_probe.cpp)
+target_compile_definitions(loopback_probe PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(loopback_probe PRIVATE
+  juce::juce_audio_devices
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
