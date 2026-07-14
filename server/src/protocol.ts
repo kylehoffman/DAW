@@ -45,6 +45,23 @@ export interface ControlError {
 
 export type ControlMessage = ControlHello | ControlWelcome | ControlError
 
+// ---- lock channel (C2 §lock: server-authoritative lease) --------------------
+
+export type LockKind = 'clip' | 'pluginSlot'
+
+export interface LockRequest {
+  action: 'acquire' | 'renew' | 'release'
+  objectId: string
+  objectKind: LockKind
+}
+
+export type LockServerMessage =
+  | { type: 'grant'; objectId: string; holder: string; expiresAt: number }
+  | { type: 'denied'; objectId: string; holder: string }
+  | { type: 'released'; objectId: string }
+  // full table snapshot, sent once on join (late joiners see current leases)
+  | { type: 'state'; locks: { objectId: string; holder: string; expiresAt: number; objectKind: LockKind }[] }
+
 export interface PresenceMessage {
   userId?: string // filled by server on fan-out
   cursor?: { trackId: string; tick: number }

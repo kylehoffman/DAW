@@ -11,7 +11,8 @@
 namespace daw::app
 {
 
-class MainComponent : public juce::Component
+class MainComponent : public juce::Component,
+                      private juce::Timer
 {
 public:
     MainComponent(const juce::String& userId, const juce::String& host, int port,
@@ -22,6 +23,13 @@ public:
             arrangement.repaint();
             refreshStatus();
         };
+        state.onToast = [this](const juce::String& msg) {
+            toastText = msg;
+            toastUntil = juce::Time::getMillisecondCounter() + 3500;
+            refreshStatus();
+            startTimer(500); // clears the toast when it expires
+        };
+        setWantsKeyboardFocus(true);
 
         playButton.onClick = [this] {
             auto& t = state.engine.transport();
@@ -61,14 +69,38 @@ public:
 
     void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff14171a)); }
 
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        const auto cmd = juce::ModifierKeys::commandModifier;
+        if (key == juce::KeyPress('z', cmd, 0)) { state.performUndo(); return true; }
+        if (key == juce::KeyPress('z', cmd | juce::ModifierKeys::shiftModifier, 0))
+        {
+            state.performRedo();
+            return true;
+        }
+        return false;
+    }
+
 private:
+    void timerCallback() override
+    {
+        if (juce::Time::getMillisecondCounter() > toastUntil)
+        {
+            toastText.clear();
+            stopTimer();
+            refreshStatus();
+        }
+    }
+
     void refreshStatus()
     {
         juce::String peers;
         for (const auto& [id, p] : state.session.peers())
             peers << (peers.isEmpty() ? "" : ", ") << id;
-        status.setText(statusText + (peers.isEmpty() ? "" : "  |  peers: " + peers),
-                       juce::dontSendNotification);
+        status.setText(
+            (toastText.isNotEmpty() ? "⚠ " + toastText + "   |   " : juce::String())
+                + statusText + (peers.isEmpty() ? "" : "  |  peers: " + peers),
+            juce::dontSendNotification);
     }
 
     AppState state;
@@ -76,6 +108,8 @@ private:
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
     juce::Label status;
     juce::String statusText;
+    juce::String toastText;
+    uint32_t toastUntil = 0;
 };
 
 class DawApplication : public juce::JUCEApplication

@@ -85,6 +85,13 @@ int main(int argc, char** argv)
     project.setMixer("t-js", -6.0, 0.0);
     session.flushLocal();
 
+    // lock dance: hold c-cpp so the JS peer gets denied on it (C2 lock channel)
+    session.sendLock("acquire", "c-cpp");
+    pollUntil("own lock on c-cpp granted", 5000, [&] {
+        const auto it = session.locks().find("c-cpp");
+        return it != session.locks().end() && it->second == "cpp-user";
+    });
+
     // JS verifies our edit and acks through the doc itself
     pollUntil("JS peer acked via meta.jsDone", 15000, [&] {
         Branch* root = project.doc().rootMap("project");
@@ -93,6 +100,19 @@ int main(int argc, char** argv)
         const std::string v = meta ? YrsDoc::jsonAt(meta, txn, "jsDone") : "";
         YrsDoc::closeTxn(txn);
         return v == "true";
+    });
+
+    // JS acquired its own lock during the dance; it must be visible here
+    pollUntil("JS peer's lock on c-js-obj visible", 5000, [&] {
+        const auto it = session.locks().find("c-js-obj");
+        return it != session.locks().end() && it->second == "js-peer";
+    });
+    session.sendLock("release", "c-cpp");
+
+    // JS disconnects after acking — its lock must be freed by the server
+    pollUntil("peer disconnect frees its lock", 10000, [&] {
+        session.poll();
+        return session.locks().find("c-js-obj") == session.locks().end();
     });
 
     // the merged, live-synced doc drives audio through the C1 snapshot path

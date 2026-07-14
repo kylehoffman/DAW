@@ -45,6 +45,16 @@ client.sendPresence({ cursor: { trackId: 't-js', tick: 480 } })
 await until('C++ edited t-js mixer to -6 dB', () =>
   project.get('tracks')?.get('t-js')?.get('mixer')?.get('gain') === -6)
 
+// -- lock dance (C2 lock channel, P2) ----------------------------------------
+await until('saw C++ lock on c-cpp', () => client.locks.get('c-cpp') === 'cpp-user')
+let denied = null
+client.onLockDenied = (objectId, holder) => { denied = { objectId, holder } }
+client.sendLock('acquire', 'c-cpp')
+await until('denied: c-cpp held by cpp-user', () =>
+  denied?.objectId === 'c-cpp' && denied?.holder === 'cpp-user')
+client.sendLock('acquire', 'c-js-obj')
+await until('own lock on c-js-obj granted', () => client.locks.get('c-js-obj') === 'js-peer')
+
 client.transact(() => { project.get('meta').set('jsDone', true) })
 await new Promise((r) => setTimeout(r, 100)) // let the op flush
 await client.disconnect()

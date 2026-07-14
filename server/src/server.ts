@@ -13,9 +13,10 @@
 
 import { WebSocketServer, WebSocket } from 'ws'
 import {
-  Channel, ControlHello, encodeFrame, encodeJsonFrame, decodeFrame, decodeJson, b64,
+  Channel, ControlHello, LockRequest, encodeFrame, encodeJsonFrame, decodeFrame, decodeJson, b64,
 } from './protocol.js'
 import { LogStore } from './oplog.js'
+import { LockTable } from './locks.js'
 
 interface Client {
   ws: WebSocket
@@ -31,18 +32,38 @@ export interface SyncServerOptions {
   dataDir: string
   /** P1 auth stub: accept any non-empty token. Replace with real membership in P2+. */
   authenticate?: (projectId: string, userId: string, token: string) => boolean
+  /** Lock lease TTL (C2: 60 s). Overridable so tests can exercise expiry fast. */
+  lockTtlMs?: number
+  /** Expiry sweep cadence. */
+  lockSweepMs?: number
 }
 
 export class SyncServer {
   private readonly wss: WebSocketServer
   private readonly store: LogStore
   private readonly rooms = new Map<string, Set<Client>>()
+  private readonly locks = new Map<string, LockTable>() // projectId -> table
+  private readonly sweeper: ReturnType<typeof setInterval>
   private colorCounter = 0
 
   constructor(private readonly opts: SyncServerOptions) {
     this.store = new LogStore(opts.dataDir)
     this.wss = new WebSocketServer({ port: opts.port })
     this.wss.on('connection', (ws) => this.onConnection(ws))
+    this.sweeper = setInterval(() => this.sweepLocks(), opts.lockSweepMs ?? 1000)
+    this.sweeper.unref?.()
+  }
+
+  private lockTable(projectId: string): LockTable {
+    let t = this.locks.get(projectId)
+    if (!t) { t = new LockTable(this.opts.lockTtlMs ?? 60_000); this.locks.set(projectId, t) }
+    return t
+  }
+
+  private sweepLocks(): void {
+    for (const [projectId, table] of this.locks)
+      for (const objectId of table.sweep())
+        this.broadcast(projectId, encodeJsonFrame(Channel.Lock, { type: 'released', objectId }))
   }
 
   async listening(): Promise<number> {
@@ -92,8 +113,12 @@ export class SyncServer {
           this.fanOut(client, encodeJsonFrame(Channel.Presence, p))
           break
         }
+        case Channel.Lock: {
+          this.handleLock(client, decodeJson<LockRequest>(frame.payload))
+          break
+        }
         default:
-          break // lock channel: P2
+          break
       }
     })
 
@@ -102,6 +127,9 @@ export class SyncServer {
       const room = this.rooms.get(client.projectId)
       room?.delete(client)
       this.fanOut(client, encodeJsonFrame(Channel.Presence, { userId: client.userId, left: true }))
+      // a dead client (killed mid-drag) frees everything it held immediately
+      for (const objectId of this.lockTable(client.projectId).releaseAllFor(client.userId))
+        this.broadcast(client.projectId, encodeJsonFrame(Channel.Lock, { type: 'released', objectId }))
     })
   }
 
@@ -128,8 +156,50 @@ export class SyncServer {
     const diff = log.diffFor(sv)
     if (diff.byteLength > 2) ws.send(encodeFrame(Channel.Ops, diff)) // empty update encodes as 2 bytes
 
+    // current lock table, so a late joiner shows peers' in-flight gestures
+    const leases = this.lockTable(hello.projectId).snapshot()
+    if (leases.length > 0)
+      ws.send(encodeJsonFrame(Channel.Lock, { type: 'state', locks: leases }))
+
     room.add(client)
     return client
+  }
+
+  private handleLock(client: Client, req: LockRequest): void {
+    const table = this.lockTable(client.projectId)
+    switch (req.action) {
+      case 'acquire': {
+        const r = table.acquire(client.userId, req.objectId, req.objectKind)
+        if (r.ok)
+          this.broadcast(client.projectId, encodeJsonFrame(Channel.Lock, {
+            type: 'grant', objectId: r.lease.objectId, holder: r.lease.holder, expiresAt: r.lease.expiresAt,
+          }))
+        else
+          client.ws.send(encodeJsonFrame(Channel.Lock, {
+            type: 'denied', objectId: req.objectId, holder: r.holder,
+          }))
+        break
+      }
+      case 'renew': {
+        const r = table.renew(client.userId, req.objectId)
+        if (r.ok)
+          client.ws.send(encodeJsonFrame(Channel.Lock, {
+            type: 'grant', objectId: r.lease.objectId, holder: r.lease.holder, expiresAt: r.lease.expiresAt,
+          }))
+        else
+          client.ws.send(encodeJsonFrame(Channel.Lock, {
+            type: 'denied', objectId: req.objectId, holder: r.holder,
+          }))
+        break
+      }
+      case 'release': {
+        if (table.release(client.userId, req.objectId))
+          this.broadcast(client.projectId, encodeJsonFrame(Channel.Lock, {
+            type: 'released', objectId: req.objectId,
+          }))
+        break
+      }
+    }
   }
 
   private fanOut(from: Client, frame: Uint8Array): void {
@@ -141,7 +211,16 @@ export class SyncServer {
     }
   }
 
+  /** Send to every open socket in the room, including the originator. */
+  private broadcast(projectId: string, frame: Uint8Array): void {
+    const room = this.rooms.get(projectId)
+    if (!room) return
+    for (const peer of room)
+      if (peer.ws.readyState === WebSocket.OPEN) peer.ws.send(frame)
+  }
+
   async close(): Promise<void> {
+    clearInterval(this.sweeper)
     for (const room of this.rooms.values()) for (const c of room) c.ws.close()
     await new Promise<void>((res) => this.wss.close(() => res()))
     this.store.closeAll()

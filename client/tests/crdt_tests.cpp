@@ -5,6 +5,7 @@
 // Run from the repo root: build/crdt_tests_artefacts/crdt_tests <scratch-dir>
 
 #include "../crdt/ProjectDoc.h"
+#include "../crdt/UndoEngine.h"
 #include "../engine/Compiler.h"
 #include "../engine/Engine.h"
 
@@ -171,6 +172,123 @@ static void testDocToAudio()
     exchange.rtStopped();
 }
 
+static void testClipOps()
+{
+    section("4. Clip ops: split / join / slip / fades (P2)");
+    ProjectDoc d("solo2");
+    makeFixture(d); // t1: c1 (start 48000, len 96000, asset), c2
+
+    // split c1 at its midpoint
+    const auto splitRec = d.splitClip("t1", "c1", 96000);
+    check(splitRec.added.size() == 2 && splitRec.removed.size() == 1,
+          "split records inverse: 1 removed original, 2 added halves");
+    const auto left = d.clipVar("t1", "c1");
+    const std::string rightId = splitRec.added[1].clipId();
+    const auto right = d.clipVar("t1", rightId);
+    check((double) left.getProperty("length", 0.0) == 48000.0
+          && (double) right.getProperty("start", 0.0) == 96000.0
+          && (double) right.getProperty("offset", 0.0) == 48000.0
+          && (double) right.getProperty("length", 0.0) == 48000.0,
+          "split halves have correct start/offset/length");
+
+    // join them back
+    const auto joinRec = d.joinClips("t1", "c1", rightId);
+    check(!joinRec.empty(), "contiguous halves join");
+    const auto joined = d.clipVar("t1", "c1");
+    check((double) joined.getProperty("length", 0.0) == 96000.0
+          && !d.clipVar("t1", rightId).isObject(),
+          "join restores original extent and removes the right id");
+
+    // join must refuse non-contiguous clips (c1 and c2 are far apart)
+    check(d.joinClips("t1", "c1", "c2").empty(), "non-contiguous join is refused");
+
+    // slip clamps at zero
+    d.slipClip("t1", "c1", 5000);
+    check((double) d.clipVar("t1", "c1").getProperty("offset", -1.0) == 5000.0, "slip shifts offset");
+    d.slipClip("t1", "c1", -99999);
+    check((double) d.clipVar("t1", "c1").getProperty("offset", -1.0) == 0.0, "slip clamps at 0");
+
+    d.setFade("t1", "c1", true, 256);
+    check((double) d.clipVar("t1", "c1").getProperty("fadeIn", 0.0) == 256.0, "fade-in set");
+}
+
+static void testUndoEngine()
+{
+    section("5. Per-user undo: selective inverses, interleaved with a peer (P2)");
+
+    // -- single replica: gesture coalescing + structural round-trips ---------
+    {
+        ProjectDoc d("alice");
+        makeFixture(d);
+        UndoEngine undo(d);
+
+        // a drag gesture = many field writes, one undo step
+        undo.beginGesture();
+        undo.record(d.setClipField("t1", "c1", "start", (int64_t) 50000));
+        undo.record(d.setClipField("t1", "c1", "start", (int64_t) 60000));
+        undo.record(d.setClipField("t1", "c1", "start", (int64_t) 70000));
+        undo.endGesture();
+        auto r = undo.undo();
+        check(r.applied == 1 && (double) d.clipVar("t1", "c1").getProperty("start", 0.0) == 48000.0,
+              "coalesced drag undoes to pre-gesture start in one step");
+        r = undo.redo();
+        check((double) d.clipVar("t1", "c1").getProperty("start", 0.0) == 70000.0,
+              "redo lands on the gesture's final value");
+
+        // undo restores a removed clip's full plain-data snapshot
+        undo.record(d.removeClip("t1", "c1"));
+        check(!d.clipVar("t1", "c1").isObject(), "clip removed");
+        undo.undo();
+        const auto restored = d.clipVar("t1", "c1");
+        check(restored.isObject()
+              && (double) restored.getProperty("start", 0.0) == 70000.0
+              && restored.getProperty("assetRef", "").toString() == "asset-guitar-di",
+              "undo of remove restores the full clip (plain-data inverse)");
+
+        // split -> undo -> redo round-trips
+        undo.record(d.splitClip("t1", "c1", 100000));
+        undo.undo();
+        check((double) d.clipVar("t1", "c1").getProperty("length", 0.0) == 96000.0,
+              "undo of split restores the original clip");
+        undo.redo();
+        check((double) d.clipVar("t1", "c1").getProperty("length", 0.0) == 30000.0,
+              "redo of split re-applies both halves");
+    }
+
+    // -- two replicas: my undo never reverts the peer's interleaved edits ----
+    {
+        ProjectDoc a("alice"), b("bob");
+        makeFixture(a);
+        b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+        UndoEngine undoA(a);
+
+        // alice moves c1; bob concurrently changes its gain; both sync
+        undoA.record(a.setClipField("t1", "c1", "start", (int64_t) 10000));
+        b.setClipField("t1", "c1", "gain", -9.0);
+        b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+        a.doc().applyUpdate(b.doc().diffSince(a.doc().stateVector()));
+
+        auto r = undoA.undo();
+        b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+        const auto c1a = a.clipVar("t1", "c1");
+        check(r.applied == 1 && (double) c1a.getProperty("start", 0.0) == 48000.0,
+              "alice's undo reverts her move");
+        check((double) c1a.getProperty("gain", 0.0) == -9.0,
+              "bob's interleaved gain edit survives alice's undo");
+        check(a.canonicalJson() == b.canonicalJson(), "replicas converged after undo");
+
+        // bob overwrites the same field alice edited; her undo must skip it
+        undoA.record(a.setClipField("t1", "c1", "gain", -3.0));
+        b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+        b.setClipField("t1", "c1", "gain", -12.0);
+        a.doc().applyUpdate(b.doc().diffSince(a.doc().stateVector()));
+        r = undoA.undo();
+        check(r.applied == 0 && r.skippedFields.size() == 1
+              && (double) a.clipVar("t1", "c1").getProperty("gain", 0.0) == -12.0,
+              "undo of a peer-overwritten field is a surfaced no-op");
+    }
+}
+
 int main(int argc, char** argv)
 {
     std::printf("P1 CRDT state-layer tests (yrs %s)\n", "v0.26.0");
@@ -186,6 +304,8 @@ int main(int argc, char** argv)
     testCppReplicaConvergence();
     testJsInterop(scratch, root);
     testDocToAudio();
+    testClipOps();
+    testUndoEngine();
 
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

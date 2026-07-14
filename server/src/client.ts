@@ -5,7 +5,7 @@
 import * as Y from 'yjs'
 import { WebSocket } from 'ws'
 import {
-  Channel, ControlMessage, PresenceMessage,
+  Channel, ControlMessage, PresenceMessage, LockKind, LockServerMessage,
   encodeFrame, encodeJsonFrame, decodeFrame, decodeJson, b64,
 } from './protocol.js'
 
@@ -23,6 +23,9 @@ export class SyncClient {
   color = ''
   readonly peers = new Map<string, { color: string }>()
   readonly presence = new Map<string, PresenceMessage>()
+  /** objectId -> holder userId, mirrored from server lock fan-out. */
+  readonly locks = new Map<string, string>()
+  onLockDenied: ((objectId: string, holder: string) => void) | null = null
   private ws: WebSocket | null = null
   private connected = false
   private readonly origin: string
@@ -79,6 +82,19 @@ export class SyncClient {
           case Channel.Ops:
             Y.applyUpdate(this.doc, new Uint8Array(frame.payload), 'remote')
             break
+          case Channel.Lock: {
+            const msg = decodeJson<LockServerMessage>(frame.payload)
+            switch (msg.type) {
+              case 'grant': this.locks.set(msg.objectId, msg.holder); break
+              case 'released': this.locks.delete(msg.objectId); break
+              case 'denied': this.onLockDenied?.(msg.objectId, msg.holder); break
+              case 'state':
+                this.locks.clear()
+                for (const l of msg.locks) this.locks.set(l.objectId, l.holder)
+                break
+            }
+            break
+          }
           case Channel.Presence: {
             const p = decodeJson<PresenceMessage & { left?: boolean }>(frame.payload)
             if (p.userId) {
@@ -96,6 +112,11 @@ export class SyncClient {
 
   sendPresence(p: PresenceMessage): void {
     if (this.connected && this.ws) this.ws.send(encodeJsonFrame(Channel.Presence, p))
+  }
+
+  sendLock(action: 'acquire' | 'renew' | 'release', objectId: string, objectKind: LockKind = 'clip'): void {
+    if (this.connected && this.ws)
+      this.ws.send(encodeJsonFrame(Channel.Lock, { action, objectId, objectKind }))
   }
 
   disconnect(): Promise<void> {

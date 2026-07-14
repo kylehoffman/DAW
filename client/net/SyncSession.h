@@ -35,6 +35,10 @@ public:
     std::function<void()> onRemoteChange;          // doc changed by a peer
     std::function<void()> onPresenceChange;        // peers_ / presence updated
     std::function<void(juce::String)> onError;
+    std::function<void()> onConnected;             // welcome received (first or re-)
+    // lock channel (C2): server verdicts land here
+    std::function<void(const std::string& objectId, const std::string& holder)> onLockDenied;
+    std::function<void()> onLocksChanged;          // locks_ table updated (repaint)
 
     SyncSession(crdt::ProjectDoc& project) : project_(project) {}
 
@@ -84,6 +88,28 @@ public:
         if (connected_) sendJson(Channel::Presence, msg);
     }
 
+    // ---- locks (C2 lock channel: server-authoritative lease) ----------------
+
+    /** objectId -> holder userId, mirrored from server fan-out. */
+    const std::map<std::string, std::string>& locks() const { return locks_; }
+
+    bool isLockedByPeer(const std::string& objectId) const
+    {
+        const auto it = locks_.find(objectId);
+        return it != locks_.end() && it->second != project_.userId();
+    }
+
+    void sendLock(const char* action, const std::string& objectId,
+                  const char* objectKind = "clip")
+    {
+        if (!connected_) return;
+        auto* msg = new juce::DynamicObject();
+        msg->setProperty("action", action);
+        msg->setProperty("objectId", juce::String(objectId));
+        msg->setProperty("objectKind", objectKind);
+        sendJson(Channel::Lock, juce::var(msg));
+    }
+
     void disconnect() { ws_.close(); connected_ = false; }
 
 private:
@@ -111,6 +137,7 @@ private:
                     const Bytes full = project_.doc().diffSince({});
                     if (full.size() > 2) sendFrame(Channel::Ops, full);
                     lastSynced_ = project_.doc().stateVector();
+                    if (onConnected) onConnected();
                     if (onPresenceChange) onPresenceChange();
                 }
                 else if (type == "error" && onError)
@@ -123,6 +150,32 @@ private:
                 project_.doc().applyUpdate(payload);
                 lastSynced_ = project_.doc().stateVector(); // server already has these
                 if (onRemoteChange) onRemoteChange();
+                break;
+            }
+            case Channel::Lock:
+            {
+                const auto msg = parseJson(payload);
+                const auto type = msg.getProperty("type", "").toString();
+                const auto objectId = msg.getProperty("objectId", "").toString().toStdString();
+                if (type == "grant")
+                    locks_[objectId] = msg.getProperty("holder", "").toString().toStdString();
+                else if (type == "released")
+                    locks_.erase(objectId);
+                else if (type == "denied")
+                {
+                    if (onLockDenied)
+                        onLockDenied(objectId, msg.getProperty("holder", "").toString().toStdString());
+                    break; // denial doesn't change the table
+                }
+                else if (type == "state")
+                {
+                    locks_.clear();
+                    if (auto* arr = msg.getProperty("locks", juce::var()).getArray())
+                        for (const auto& l : *arr)
+                            locks_[l.getProperty("objectId", "").toString().toStdString()] =
+                                l.getProperty("holder", "").toString().toStdString();
+                }
+                if (onLocksChanged) onLocksChanged();
                 break;
             }
             case Channel::Presence:
@@ -168,6 +221,7 @@ private:
     bool connected_ = false;
     juce::String color_;
     std::map<juce::String, PeerPresence> peers_;
+    std::map<std::string, std::string> locks_; // objectId -> holder userId
 };
 
 } // namespace daw::net

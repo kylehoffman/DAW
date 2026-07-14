@@ -86,22 +86,20 @@ Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
 
 ## 3. Phases in detail
 
-> **Status:** P1 complete — walking skeleton green. A C++/JUCE client and a
-> JS peer edit one shared project live through the real sync server, with
-> local audio playback on each side. See [P1 exit-criteria evidence](#p1-exit-criteria-status)
-> below.
+> **Status:** P2 complete — locks + undo core green (see
+> [P2 exit-criteria evidence](#p2-exit-criteria-status)). P1 walking
+> skeleton closed before it ([P1 evidence](#p1-exit-criteria-status)); P0 +
+> Gate **G0** closed first ([sync](spikes/sync/FINDINGS.md),
+> [engine](spikes/engine/FINDINGS.md)): CRDT = Yjs (client uses
+> [yrs](client/vendor/y-crdt), the wire-compatible Rust port, via its C
+> FFI), engine = C++/JUCE, UI shell = JUCE-native, contracts C1/C2/C3
+> versioned ([docs/contracts](docs/contracts/README.md)).
 >
-> P0 closed earlier ([sync](spikes/sync/FINDINGS.md),
-> [engine](spikes/engine/FINDINGS.md)); Gate **G0 closed**: CRDT = Yjs
-> (client uses [yrs](client/vendor/y-crdt) — the wire-compatible Rust port —
-> via its C FFI), engine = C++/JUCE, UI shell = JUCE-native, contracts
-> C1/C2/C3 versioned ([docs/contracts](docs/contracts/README.md)). Two
-> non-blocking follow-ups carried forward: (1) re-run `engine_spike` on a
+> Non-blocking follow-ups carried forward: (1) re-run `engine_spike` on a
 > real interface for §4.2 latency (needed by P3), (2) edit-storm-under-
-> playback stress needs a real audio device to be meaningful — the
-> allocation-free render path is proven in [engine_tests](client/tests/engine_tests.cpp)
-> test 4, but a live storm+playback overrun test wants hardware.
-> **Next: P2 (locks + undo core) ∥ P3 (recording/monitoring).**
+> playback overrun test wants real audio hardware (render path proven
+> allocation-free in [engine_tests](client/tests/engine_tests.cpp) test 4).
+> **Next: P3 (recording + assets).**
 
 ### P0 — De-risking spikes (parallel, throwaway-permitted)
 
@@ -212,6 +210,32 @@ engine-heavy P3 for a split team.
 unrestricted; a client killed mid-drag frees its lock in ≤60 s; Cmd+Z
 reverts only your own edits, correctly interleaved with a collaborator's;
 fuzz test — N replicas, random ops + random partitions — always converges.
+
+<a id="p2-exit-criteria-status"></a>
+**P2 exit-criteria status:**
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Different clips of one track edit unrestricted | ✅ | [locks.test.ts](server/test/locks.test.ts) "second client denied / different object granted"; locks are per-objectId |
+| Client killed mid-drag frees lock ≤60 s | ✅ | disconnect frees instantly (locks.test.ts + live [sync_e2e](client/tests/sync_e2e.cpp) "peer disconnect frees its lock"); silent death worst-case = 60 s TTL sweep (heartbeat-renewal + expiry tested at fast TTL) |
+| Cmd+Z reverts only own edits, interleaved with a peer's | ✅ | [crdt_tests](client/tests/crdt_tests.cpp) §5: two-replica undo — peer's interleaved edit survives, peer-overwritten field skips as surfaced no-op, replicas converge after undo |
+| Fuzz: N replicas + random ops + partitions always converge | ✅ | [fuzz.test.ts](server/test/fuzz.test.ts): 5 replicas × 400 seeded ops, offline edits during partitions, late joiner from op log — green across seeds 7 / 1234 / 99999 / 892031 |
+
+**What shipped:**
+- Server: [locks.ts](server/src/locks.ts) lease table (60 s TTL, sweep,
+  release-all-on-disconnect) wired into the Lock channel; lock-table
+  snapshot for late joiners; 6 lock integration tests
+- Client CRDT: [EditRecord.h](client/crdt/EditRecord.h) (uniform plain-data
+  selective inverse: fields + added/removed snapshots — the C2 checklist
+  rule holds by construction), split/join/slip/fades in
+  [ProjectDoc.h](client/crdt/ProjectDoc.h), per-user
+  [UndoEngine.h](client/crdt/UndoEngine.h) (gesture coalescing,
+  skip-if-peer-overwrote, cancelGesture for lock denials)
+- Client app: implicit lock on clip mousedown + 15 s heartbeat + release on
+  mouseup; holder-colored lock badges; non-blocking denial toast; Cmd+Z /
+  Cmd+Shift+Z; double-click splits; offline edits staged per object and
+  reconciled apply-if-free on reconnect (denial rolls the staged edit back
+  via its inverse and surfaces a toast)
 
 ### P3 — Recording + assets *(parallel with P2)*
 

@@ -46,6 +46,13 @@ public:
                 g.setColour(placeholder ? juce::Colour(0xff5a5245)
                                         : juce::Colour(dragging ? 0xff5a8fd6 : 0xff3f6ea5));
                 g.fillRoundedRectangle(r.toFloat(), 4.0f);
+
+                // peer lock badge: holder-colored border (C2 lock UX)
+                if (state.session.isLockedByPeer(c.id))
+                {
+                    g.setColour(holderColour(state.session.locks().at(c.id)));
+                    g.drawRoundedRectangle(r.toFloat().reduced(1.0f), 4.0f, 2.0f);
+                }
                 g.setColour(juce::Colours::white.withAlpha(0.8f));
                 g.setFont(11.0f);
                 g.drawText(placeholder ? c.id + " (no asset)" : c.id,
@@ -88,6 +95,13 @@ public:
         for (const auto& c : t.clips)
             if (clipRect(c, row * kTrackHeight).contains(e.getPosition()))
             {
+                if (e.getNumberOfClicks() == 2) // double-click = split at point
+                {
+                    state.splitClipAt(t.id, c.id, xToSample(e.x));
+                    return;
+                }
+                if (!state.beginClipGesture(t.id, c.id)) // implicit lock (C2)
+                    return; // peer holds it: toast shown, no drag
                 draggingClip = c.id;
                 draggingTrack = t.id;
                 dragOriginStart = c.start;
@@ -109,7 +123,12 @@ public:
         state.sendCursor(draggingTrack, std::max<int64_t>(0, newStart));
     }
 
-    void mouseUp(const juce::MouseEvent&) override { draggingClip.clear(); repaint(); }
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        state.endClipGesture(); // lock release + undo-group seal
+        draggingClip.clear();
+        repaint();
+    }
 
     // ---- file drop = add clip ---------------------------------------------------
     bool isInterestedInFileDrag(const juce::StringArray& files) override
@@ -146,6 +165,14 @@ private:
     int64_t xToSample(int x) const
     {
         return std::max<int64_t>(0, (int64_t) ((x - kHeaderWidth) * samplesPerPixel));
+    }
+
+    juce::Colour holderColour(const std::string& holder) const
+    {
+        const auto it = state.session.peers().find(juce::String(holder));
+        if (it != state.session.peers().end() && it->second.color.isNotEmpty())
+            return juce::Colour::fromString("ff" + it->second.color.substring(1));
+        return juce::Colours::orange;
     }
 
     void timerCallback() override
