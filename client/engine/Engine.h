@@ -22,7 +22,21 @@ struct Transport
 class Engine
 {
 public:
-    explicit Engine(SnapshotExchange& exchange) : exchange_(exchange) {}
+    static constexpr int kMaxBlock = 4096;
+    static constexpr int kMaxPdcTracks = 64;   // PLAN §2.4 trackSoftCap
+    static constexpr int kMaxDelay = 16384;    // max compensable chain latency
+
+    explicit Engine(SnapshotExchange& exchange) : exchange_(exchange)
+    {
+        // all render-path storage preallocated here (message thread)
+        for (auto& s : scratch_) s.assign(kMaxBlock, 0.0f);
+        delays_.resize(kMaxPdcTracks);
+        for (auto& d : delays_)
+        {
+            d.l.assign(kMaxDelay, 0.0f);
+            d.r.assign(kMaxDelay, 0.0f);
+        }
+    }
 
     Transport& transport() { return transport_; }
 
@@ -42,7 +56,7 @@ public:
         int rendered = 0;
         while (rendered < numSamples)
         {
-            int chunk = numSamples - rendered;
+            int chunk = juce::jmin(numSamples - rendered, kMaxBlock); // scratch bound
             if (snap->loopEnabled && pos < snap->loopEnd)
                 chunk = (int) juce::jmin<int64_t>(chunk, snap->loopEnd - pos);
 
@@ -62,52 +76,100 @@ private:
     void renderSpan(const Snapshot& snap, int64_t pos,
                     float* const* out, int outOffset, int numSamples) noexcept
     {
+        int trackIndex = 0;
         for (const auto& track : snap.tracks)
         {
-            // equal-power pan
+            const int ti = trackIndex++;
+
+            // 1. mix clips dry (clip gain + fades only) into the track scratch
+            float* s[2] = { scratch_[0].data(), scratch_[1].data() };
+            juce::FloatVectorOperations::clear(s[0], numSamples);
+            juce::FloatVectorOperations::clear(s[1], numSamples);
+            mixClips(track, pos, s, numSamples);
+
+            // 2. insert chain (sandboxed plugins; dead ones bypass inside)
+            for (auto* proc : track.chain)
+                if (proc != nullptr) proc->process(s, 2, numSamples);
+
+            // 3. PDC: delay this track to align with the longest chain
+            if (track.delayComp > 0 && ti < kMaxPdcTracks)
+                applyDelay(delays_[(size_t) ti],
+                           (int) juce::jmin<int64_t>(track.delayComp, kMaxDelay - 1),
+                           s, numSamples);
+
+            // 4. equal-power pan + track gain + master into the bus
             const float angle = (track.pan + 1.0f) * juce::MathConstants<float>::pi / 4.0f;
-            const float gL = track.gain * std::cos(angle) * juce::MathConstants<float>::sqrt2;
-            const float gR = track.gain * std::sin(angle) * juce::MathConstants<float>::sqrt2;
+            const float gL = track.gain * std::cos(angle) * juce::MathConstants<float>::sqrt2
+                             * snap.masterGain;
+            const float gR = track.gain * std::sin(angle) * juce::MathConstants<float>::sqrt2
+                             * snap.masterGain;
+            juce::FloatVectorOperations::addWithMultiply(out[0] + outOffset, s[0], gL, numSamples);
+            juce::FloatVectorOperations::addWithMultiply(out[1] + outOffset, s[1], gR, numSamples);
+        }
+    }
 
-            for (const auto& clip : track.clips)
+    void mixClips(const TrackNode& track, int64_t pos, float* const* s, int numSamples) noexcept
+    {
+        for (const auto& clip : track.clips)
+        {
+            if (clip.source == nullptr) continue; // placeholder clip (asset syncing)
+            const int64_t clipEnd = clip.startSample + clip.length;
+            if (clip.startSample >= pos + numSamples || clipEnd <= pos)
+                continue;
+
+            const int64_t spanStart = juce::jmax(pos, clip.startSample);
+            const int64_t spanEnd   = juce::jmin(pos + numSamples, clipEnd);
+            const auto* src = clip.source.get();
+            const int64_t srcAvail = src->getNumSamples();
+
+            for (int64_t i = spanStart; i < spanEnd; ++i)
             {
-                if (clip.source == nullptr) continue; // placeholder clip (asset syncing)
-                const int64_t clipEnd = clip.startSample + clip.length;
-                if (clip.startSample >= pos + numSamples || clipEnd <= pos)
-                    continue; // clips sorted by start: could early-break; linear scan is fine at P1 scale
+                const int64_t inClip = i - clip.startSample;
+                const int64_t srcIdx = clip.offset + inClip;
+                if (srcIdx < 0 || srcIdx >= srcAvail) continue;
 
-                const int64_t spanStart = juce::jmax(pos, clip.startSample);
-                const int64_t spanEnd   = juce::jmin(pos + numSamples, clipEnd);
-                const auto* src = clip.source.get();
-                const int64_t srcAvail = src->getNumSamples();
+                float fade = 1.0f;
+                if (clip.fadeIn.lengthSamples > 0 && inClip < clip.fadeIn.lengthSamples)
+                    fade *= (float) inClip / (float) clip.fadeIn.lengthSamples;
+                const int64_t fromEnd = clip.length - inClip;
+                if (clip.fadeOut.lengthSamples > 0 && fromEnd <= clip.fadeOut.lengthSamples)
+                    fade *= (float) fromEnd / (float) clip.fadeOut.lengthSamples;
 
-                for (int64_t i = spanStart; i < spanEnd; ++i)
-                {
-                    const int64_t inClip = i - clip.startSample;
-                    const int64_t srcIdx = clip.offset + inClip;
-                    if (srcIdx < 0 || srcIdx >= srcAvail) continue;
-
-                    float fade = 1.0f;
-                    if (clip.fadeIn.lengthSamples > 0 && inClip < clip.fadeIn.lengthSamples)
-                        fade *= (float) inClip / (float) clip.fadeIn.lengthSamples;
-                    const int64_t fromEnd = clip.length - inClip;
-                    if (clip.fadeOut.lengthSamples > 0 && fromEnd <= clip.fadeOut.lengthSamples)
-                        fade *= (float) fromEnd / (float) clip.fadeOut.lengthSamples;
-
-                    const float g = clip.gain * fade * snap.masterGain;
-                    const int outIdx = outOffset + (int) (i - pos);
-                    const float sL = src->getSample(0, (int) srcIdx);
-                    const float sR = src->getNumChannels() > 1 ? src->getSample(1, (int) srcIdx) : sL;
-                    out[0][outIdx] += sL * g * gL;
-                    out[1][outIdx] += sR * g * gR;
-                }
+                const float g = clip.gain * fade;
+                const int idx = (int) (i - pos);
+                const float sL = src->getSample(0, (int) srcIdx);
+                const float sR = src->getNumChannels() > 1 ? src->getSample(1, (int) srcIdx) : sL;
+                s[0][idx] += sL * g;
+                s[1][idx] += sR * g;
             }
         }
+    }
+
+    struct DelayLine
+    {
+        std::vector<float> l, r;
+        int w = 0;
+    };
+
+    static void applyDelay(DelayLine& d, int delaySamples, float* const* s, int n) noexcept
+    {
+        const int len = (int) d.l.size();
+        int w = d.w;
+        for (int i = 0; i < n; ++i)
+        {
+            const int r = (w - delaySamples + len) % len;
+            d.l[w] = s[0][i]; s[0][i] = d.l[r];
+            d.r[w] = s[1][i]; s[1][i] = d.r[r];
+            w = (w + 1) % len;
+        }
+        d.w = w;
     }
 
     SnapshotExchange& exchange_;
     Transport transport_;
     std::atomic<uint64_t> lastRenderedVersion_ { 0 };
+    std::vector<float> scratch_[2];
+    std::vector<DelayLine> delays_;
 };
 
 } // namespace daw::engine

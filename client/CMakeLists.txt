@@ -72,6 +72,82 @@ target_link_libraries(sync_e2e PRIVATE
   juce::juce_recommended_config_flags
 )
 
+# ---- TestGain fixture plugin (P4 test fixture; never ships) -------------------
+juce_add_plugin(TestGain
+  PRODUCT_NAME "TestGain"
+  COMPANY_NAME "DAW Tests"
+  PLUGIN_MANUFACTURER_CODE Dwts
+  PLUGIN_CODE Tgn1
+  FORMATS VST3
+  COPY_PLUGIN_AFTER_BUILD FALSE)
+target_sources(TestGain PRIVATE testplugin/TestGain.cpp)
+target_compile_definitions(TestGain PUBLIC
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_link_libraries(TestGain PRIVATE
+  juce::juce_audio_processors
+  juce::juce_audio_utils
+  juce::juce_recommended_config_flags
+)
+
+# ---- out-of-process plugin scanner (P4, §5.1) ---------------------------------
+juce_add_console_app(plugin_scanner PRODUCT_NAME "plugin_scanner")
+target_sources(plugin_scanner PRIVATE tools/plugin_scanner.cpp)
+target_compile_definitions(plugin_scanner PRIVATE
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1)
+target_link_libraries(plugin_scanner PRIVATE
+  juce::juce_audio_processors
+  juce::juce_audio_utils
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- sandboxed plugin host (P4, §5.1: one plugin per process) -----------------
+juce_add_console_app(plugin_host PRODUCT_NAME "plugin_host")
+target_sources(plugin_host PRIVATE tools/plugin_host.cpp)
+target_compile_definitions(plugin_host PRIVATE
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1
+  JUCE_MODAL_LOOPS_PERMITTED=1)
+target_link_libraries(plugin_host PRIVATE
+  juce::juce_audio_processors
+  juce::juce_audio_utils
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- sandbox bridge tests (real child process + TestGain) ---------------------
+juce_add_console_app(sandbox_tests PRODUCT_NAME "sandbox_tests")
+target_sources(sandbox_tests PRIVATE tests/sandbox_tests.cpp)
+target_compile_definitions(sandbox_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(sandbox_tests PRIVATE
+  juce::juce_events
+  juce::juce_core
+  juce::juce_recommended_config_flags
+)
+
+# ---- plugin chain tests (CRDT slots -> compiler -> engine -> sandbox, PDC) ----
+juce_add_console_app(plugin_chain_tests PRODUCT_NAME "plugin_chain_tests")
+target_sources(plugin_chain_tests PRIVATE tests/plugin_chain_tests.cpp)
+target_compile_definitions(plugin_chain_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(plugin_chain_tests PRIVATE
+  yrs_ffi
+  juce::juce_audio_formats
+  juce::juce_audio_basics
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- blob pipeline tests (sandbox state -> asset store -> CRDT -> restore) ----
+juce_add_console_app(blob_pipeline_tests PRODUCT_NAME "blob_pipeline_tests")
+target_sources(blob_pipeline_tests PRIVATE tests/blob_pipeline_tests.cpp)
+target_compile_definitions(blob_pipeline_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(blob_pipeline_tests PRIVATE
+  yrs_ffi
+  juce::juce_audio_formats
+  juce::juce_cryptography
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
 # ---- recording tests (headless, synthetic input) -----------------------------
 juce_add_console_app(recording_tests PRODUCT_NAME "recording_tests")
 target_sources(recording_tests PRIVATE tests/recording_tests.cpp)
@@ -110,6 +186,17 @@ target_sources(crdt_tests PRIVATE tests/crdt_tests.cpp)
 target_compile_definitions(crdt_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(crdt_tests PRIVATE
   yrs_ffi
+  juce::juce_audio_formats
+  juce::juce_audio_basics
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)
+
+# ---- 50-instance callback budget bench (P4 exit criterion) --------------------
+juce_add_console_app(budget_bench PRODUCT_NAME "budget_bench")
+target_sources(budget_bench PRIVATE tests/budget_bench.cpp)
+target_compile_definitions(budget_bench PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(budget_bench PRIVATE
   juce::juce_audio_formats
   juce::juce_audio_basics
   juce::juce_events

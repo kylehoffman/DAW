@@ -86,7 +86,18 @@ Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
 
 ## 3. Phases in detail
 
-> **Status:** P3 code-complete — recording + assets green (see
+> **Status:** P4 core complete — sandboxed plugins green (see
+> [P4 exit-criteria evidence](#p4-exit-criteria-status)): out-of-process
+> scanner, one-plugin-per-process sandbox with SHM+semaphore audio bridge,
+> kill -9 recovery with state restore, per-param CRDT sync, sample-exact
+> PDC, blob pipeline with **bit-identical Archetype state across
+> machines**, and a 50-instance session at ~7 % of callback budget.
+> Deferred from P4: Windows parity (no Windows machine available),
+> automation lanes (touch/latch/write), plugin editor GUI in the sandbox,
+> and app-level chain UI (engine/state layers are fully wired and tested
+> headless). Previous phase status below.
+>
+> ~~**Status:** P3 code-complete~~ — recording + assets green (see
 > [P3 exit-criteria evidence](#p3-exit-criteria-status)); the ±1 ms
 > loopback verification is the one open item, waiting on a 60-second
 > physical patch (Scarlett line-out → input 2). P2 (locks + undo)
@@ -317,6 +328,37 @@ The hard middle. Needs P2 (editor locks) and P3 (asset store for blobs).
 restore on machine B; `kill -9` on a plugin sandbox glitches only that
 track and recovers via chip; automation renders identically on both
 machines; 50-instance session stays within callback budget.
+
+<a id="p4-exit-criteria-status"></a>
+**P4 exit-criteria status:**
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Archetype state bit-identical A→B | ✅ | [blob_pipeline_tests](client/tests/blob_pipeline_tests.cpp): sandbox getState → content-addressed asset store → CRDT `stateBlob{ref,version}` → peer download → setState → re-capture **byte-equal**, for TestGain and the real Archetype Tim Henson X |
+| kill -9 glitches only that track, recovers | ✅ | [sandbox_tests](client/tests/sandbox_tests.cpp): SIGKILL mid-render → dry passthrough same block (no hang/crash), health check flags Dead, restart restores pre-crash state audibly |
+| Automation renders identically | ◐ partial | per-param CRDT LWW sync proven ([plugin_chain_tests](client/tests/plugin_chain_tests.cpp) §1) — same values → same DSP on all machines; breakpoint automation *lanes* (touch/latch/write) deferred |
+| 50 instances within callback budget | ✅ | [budget_bench](client/tests/budget_bench.cpp): 50 sandbox processes, 44.1 k/512 → p50 0.51 ms, p99 0.79 ms, max 0.83 ms vs 11.61 ms budget; 0 blocks over, 0 sandbox misses under a ~500 edits/s param storm |
+| Windows parity | ⏳ deferred | no Windows machine in this environment; the sandbox uses POSIX shm/semaphores — Windows needs a named-shared-memory + event port (seam noted in PluginShm.h) |
+
+**What shipped:**
+- [plugin_scanner](client/tools/plugin_scanner.cpp) + [PluginCatalog.h](client/plugins/PluginCatalog.h):
+  plugin loading crashes a disposable child, never the client; verified on
+  TestGain and Archetype
+- [TestGain](client/testplugin/TestGain.cpp): in-repo VST3 fixture (gain,
+  settable latency, crash-on-command, opaque blob note) — sandbox/PDC/kill
+  tests run without iLok
+- [plugin_host](client/tools/plugin_host.cpp) + [PluginProxy.h](client/plugins/PluginProxy.h)
+  + [PluginShm.h](client/plugins/PluginShm.h): one plugin per process;
+  SHM block exchange with **semaphore wakeup** (~10 µs; the earlier 200 µs
+  poll would have blown the budget at 50 serial round-trips) and a
+  spin-with-deadline RT client that bypasses dry on timeout
+- Chain in the CRDT (`addPluginSlot`/`setPluginParam`/`setPluginBlob` in
+  [ProjectDoc.h](client/crdt/ProjectDoc.h), mirroring schema.js) →
+  [Compiler](client/engine/Compiler.h) resolves slots to live proxies →
+  [Engine](client/engine/Engine.h) renders per-track scratch → chain →
+  **PDC delay** → pan/gain (impulse alignment proven sample-exact)
+- P0-E settle lesson baked into plugin_host (warmup blocks + pumped
+  message loop before ready/getState)
 
 ### P5 — Render path (freeze · stems · export)
 

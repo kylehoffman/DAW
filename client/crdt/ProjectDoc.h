@@ -247,6 +247,71 @@ public:
         return rec;
     }
 
+    // ---- plugin chain (P4, §5.1/§5.2; mirrors schema.js addPluginSlot) ------
+    // Slot add/remove and param tweaks are deliberately outside the undo
+    // history at P4 (param automation gets its own treatment later).
+
+    void addPluginSlot(const std::string& trackId, const std::string& slotId,
+                       const std::string& name, const std::string& vendor, double ord)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            Branch* chain = YrsDoc::childMap(track, txn, "chain");
+            if (chain == nullptr) return;
+
+            const std::string ident = "{\"name\":\"" + name + "\",\"vendor\":\"" + vendor
+                                      + "\",\"format\":\"VST3\"}";
+            const char* blobKeys[] = { "version", "assetRef" };
+            YInput blobVals[] = { yinput_float(0), yinput_null() };
+            const char* keys[] = { "id", "ident", "ord", "ownerUserId", "params", "stateBlob" };
+            YInput vals[] = {
+                yinput_string(slotId.c_str()), yinput_string(ident.c_str()),
+                yinput_float(ord), yinput_string(userId_.c_str()),
+                yinput_ymap(nullptr, nullptr, 0), // params: index -> normalized (CRDT per-param)
+                yinput_ymap((char**) blobKeys, blobVals, 2), // §5.2 version + LWW
+            };
+            YInput slot = yinput_ymap((char**) keys, vals, 6);
+            ymap_insert(chain, txn, slotId.c_str(), &slot);
+        });
+    }
+
+    void removePluginSlot(const std::string& trackId, const std::string& slotId)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            if (Branch* chain = YrsDoc::childMap(track, txn, "chain"))
+                ymap_remove(chain, txn, slotId.c_str());
+        });
+    }
+
+    /** Per-parameter CRDT sync (§4.6): one LWW register per param index. */
+    void setPluginParam(const std::string& trackId, const std::string& slotId,
+                        int paramIndex, double normalized)
+    {
+        withSlot(trackId, slotId, [&](Branch* slot, YTransaction* txn) {
+            if (Branch* params = YrsDoc::childMap(slot, txn, "params"))
+            {
+                const std::string key = std::to_string(paramIndex);
+                YInput v = yinput_float(normalized);
+                ymap_insert(params, txn, key.c_str(), &v);
+            }
+        });
+    }
+
+    /** Repoint the opaque state blob (§5.2): content-addressed bytes live in
+        the asset store; the doc carries ref + a version counter for LWW. */
+    void setPluginBlob(const std::string& trackId, const std::string& slotId,
+                       const std::string& assetRef, int64_t version)
+    {
+        withSlot(trackId, slotId, [&](Branch* slot, YTransaction* txn) {
+            if (Branch* blob = YrsDoc::childMap(slot, txn, "stateBlob"))
+            {
+                YInput r = assetRef.empty() ? yinput_null() : yinput_string(assetRef.c_str());
+                YInput v = yinput_float((double) version);
+                ymap_insert(blob, txn, "assetRef", &r);
+                ymap_insert(blob, txn, "version", &v);
+            }
+        });
+    }
+
     // ---- plain-data reads / restores (undo engine + inverses) ---------------
 
     /** Whole clip as a plain juce::var; void() if absent. */
@@ -367,6 +432,25 @@ public:
                         tm.clips.push_back(std::move(cm));
                     }
                 }
+                if (auto* chainObj = t.getProperty("chain", juce::var()).getDynamicObject())
+                {
+                    for (const auto& sp : chainObj->getProperties())
+                    {
+                        const juce::var& s = sp.value;
+                        engine::PluginSlotModel sm;
+                        sm.id = s.getProperty("id", "").toString().toStdString();
+                        sm.ord = (double) s.getProperty("ord", 0.0);
+                        const auto ident = juce::JSON::parse(s.getProperty("ident", "{}").toString());
+                        sm.name = ident.getProperty("name", "").toString().toStdString();
+                        if (auto* paramsObj = s.getProperty("params", juce::var()).getDynamicObject())
+                            for (const auto& pp : paramsObj->getProperties())
+                                sm.params[pp.name.toString().getIntValue()] = (double) pp.value;
+                        const juce::var blob = s.getProperty("stateBlob", juce::var());
+                        sm.blobRef = blob.getProperty("assetRef", "").toString().toStdString();
+                        sm.blobVersion = (int64_t) blob.getProperty("version", 0);
+                        tm.chain.push_back(std::move(sm));
+                    }
+                }
                 model.tracks.push_back(std::move(tm));
             }
         }
@@ -435,6 +519,16 @@ private:
             Branch* tracks = YrsDoc::childMap(project, txn, "tracks");
             if (Branch* track = YrsDoc::childMap(tracks, txn, trackId.c_str()))
                 fn(track, txn);
+        });
+    }
+
+    void withSlot(const std::string& trackId, const std::string& slotId,
+                  const std::function<void(Branch*, YTransaction*)>& fn)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            Branch* chain = YrsDoc::childMap(track, txn, "chain");
+            if (Branch* slot = chain ? YrsDoc::childMap(chain, txn, slotId.c_str()) : nullptr)
+                fn(slot, txn);
         });
     }
 

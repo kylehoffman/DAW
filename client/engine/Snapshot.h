@@ -32,11 +32,24 @@ struct ClipInstance
     FadeSpec fadeIn, fadeOut;
 };
 
+/** RT-safe processor handle a snapshot can carry (C1 invariant 4: handle
+    stays valid for the snapshot's lifetime — the owner, AppState, retires
+    proxies only after no live snapshot references them). Implemented by
+    plugins::PluginProxy; the engine never includes plugin machinery. */
+struct RtProcessor
+{
+    virtual ~RtProcessor() = default;
+    virtual void process(float* const* channels, int numChannels, int numSamples) = 0;
+};
+
 struct TrackNode
 {
     float gain = 1.0f;         // linear
     float pan = 0.0f;          // -1..+1, equal-power
     std::vector<ClipInstance> clips; // sorted by startSample at compile time
+    std::vector<RtProcessor*> chain; // insert chain, chain order
+    int64_t delayComp = 0;     // PDC: post-chain delay aligning this track
+                               // to the session's max chain latency
 };
 
 // Lifetime accounting (reclamation tests + leak telemetry). Construction and

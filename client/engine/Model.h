@@ -5,6 +5,7 @@
 #pragma once
 
 #include "Snapshot.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,17 @@ struct ClipModel
     int64_t fadeInSamples = 0, fadeOutSamples = 0;
 };
 
+struct PluginSlotModel
+{
+    std::string id;
+    double ord = 0.0;              // chain position (fractional index, C2)
+    std::string name;              // from ident JSON
+    std::string bundlePath;        // local install location (per-machine)
+    std::map<int, double> params;  // paramIndex -> normalized value (CRDT-synced)
+    std::string blobRef;           // sha256: asset ref of the opaque state (§5.2)
+    int64_t blobVersion = 0;       // LWW version counter
+};
+
 struct TrackModel
 {
     std::string id;
@@ -30,6 +42,7 @@ struct TrackModel
     float gainDb = 0.0f;
     float pan = 0.0f;
     std::vector<ClipModel> clips;
+    std::vector<PluginSlotModel> chain; // insert chain, ordered by ord
 };
 
 struct ProjectModel
