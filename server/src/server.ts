@@ -158,6 +158,7 @@ export class SyncServer {
         case Channel.Presence: {
           const p = decodeJson<Record<string, unknown>>(frame.payload)
           p.userId = client.userId // server-authoritative attribution
+          p.color = client.color   // self-describing: fixes one-way cursors
           this.fanOut(client, encodeJsonFrame(Channel.Presence, p))
           break
         }
@@ -210,6 +211,12 @@ export class SyncServer {
       ws.send(encodeJsonFrame(Channel.Lock, { type: 'state', locks: leases }))
 
     room.add(client)
+    // announce the join to existing members: without this, whoever joined
+    // FIRST never learns a later joiner's color (welcome only covers
+    // pre-existing peers) and paints their cursor invisibly
+    this.fanOut(client, encodeJsonFrame(Channel.Presence, {
+      userId: client.userId, color: client.color, joined: true,
+    }))
     return client
   }
 

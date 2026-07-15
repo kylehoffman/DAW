@@ -172,6 +172,57 @@ public:
         gestureTrack_.clear();
     }
 
+    // ---- track selection (local UI state; record + chain panel target) -------
+
+    const std::string& selectedTrack() const { return selectedTrack_; }
+    void selectTrack(const std::string& trackId)
+    {
+        selectedTrack_ = trackId;
+        notify();
+    }
+
+    /** Delete a whole track (undoable; refused while a peer holds any of
+        its clips). */
+    void removeTrack(const std::string& trackId)
+    {
+        for (const auto& t : model.tracks)
+            if (t.id == trackId)
+                for (const auto& c : t.clips)
+                    if (session.isLockedByPeer(c.id))
+                    {
+                        toast("can't delete: clip locked by " + session.locks().at(c.id));
+                        return;
+                    }
+        if (selectedTrack_ == trackId) selectedTrack_.clear();
+        if (monitoredTrack_ == trackId) monitoredTrack_.clear();
+        undo.record(project.removeTrack(trackId));
+        localEdited();
+    }
+
+    // ---- clip clipboard (local; copy/paste via context menu) -----------------
+
+    bool hasClipboard() const { return clipboard_.isObject(); }
+
+    void copyClip(const std::string& trackId, const std::string& clipId)
+    {
+        clipboard_ = project.clipVar(trackId, clipId);
+        if (hasClipboard()) toast("clip copied");
+    }
+
+    void pasteClip(const std::string& trackId, int64_t atSample)
+    {
+        if (!hasClipboard()) { toast("clipboard is empty"); return; }
+        juce::var clip = clipboard_.clone();
+        clip.getDynamicObject()->setProperty(
+            "id", "c-" + juce::Uuid().toDashedString().substring(0, 8));
+        clip.getDynamicObject()->setProperty("start", (double) std::max<int64_t>(0, atSample));
+        project.insertClipVar(trackId, clip);
+        crdt::EditRecord rec { "paste clip" };
+        rec.added.push_back({ trackId, clip });
+        undo.record(std::move(rec));
+        localEdited();
+    }
+
     void moveClip(const std::string& trackId, const std::string& clipId, int64_t newStart)
     {
         undo.record(project.setClipField(trackId, clipId, "start", std::max<int64_t>(0, newStart)));
@@ -687,6 +738,8 @@ private:
     }
 
     std::string monitoredTrack_; // §4.4: message thread; compiled into snapshots
+    std::string selectedTrack_;  // local UI selection (record target, chain panel)
+    juce::var clipboard_;        // copied clip (plain data, local-only)
     std::string recordingTrack_, recordingClip_;
     std::set<std::string> downloading_; // in-flight asset downloads (message thread)
     std::map<std::string, std::string> editorTrack_; // open editor -> its track

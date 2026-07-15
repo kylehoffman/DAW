@@ -46,8 +46,14 @@ struct EditRecord
     std::vector<FieldEdit> fields;
     std::vector<ClipSnapshot> added;    // undo removes these
     std::vector<ClipSnapshot> removed;  // undo restores these
+    // whole-track structural ops: full plain-data track subtrees at op time
+    std::vector<juce::var> removedTracks; // undo restores these
 
-    bool empty() const { return fields.empty() && added.empty() && removed.empty(); }
+    bool empty() const
+    {
+        return fields.empty() && added.empty() && removed.empty()
+               && removedTracks.empty();
+    }
 };
 
 /** Outcome of applying an undo/redo; skips are surfaced, never silent. */

@@ -141,6 +141,27 @@ test('presence fans out with server-authoritative userId and clears on leave', a
   await b.disconnect()
 })
 
+test('EARLIER joiner learns a LATER joiner\'s color (join announce + tagged presence)', async () => {
+  const early = makeClient('p5b', 'early-bird')
+  await early.connect()
+
+  const late = makeClient('p5b', 'late-comer')
+  await late.connect()
+
+  // join announcement alone must deliver the color (before any cursor move)
+  await settle(() => early.peers.has('late-comer'))
+  const announced = early.peers.get('late-comer')?.color ?? ''
+  assert.match(announced, /^#/, 'early joiner got the late joiner\'s color from the join announce')
+
+  // and the cursor presence itself is color-tagged too
+  late.sendPresence({ cursor: { trackId: 't1', tick: 0 } })
+  await settle(() => early.presence.has('late-comer'))
+  assert.equal((early.presence.get('late-comer') as { color?: string }).color, announced)
+
+  await early.disconnect()
+  await late.disconnect()
+})
+
 test('empty token is rejected', async () => {
   const bad = new SyncClient({ url, projectId: 'p6', userId: 'mallory', token: '' })
   await assert.rejects(() => bad.connect(), /auth/)

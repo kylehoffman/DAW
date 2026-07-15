@@ -109,10 +109,14 @@ export class SyncClient {
             break
           }
           case Channel.Presence: {
-            const p = decodeJson<PresenceMessage & { left?: boolean }>(frame.payload)
+            const p = decodeJson<PresenceMessage & { left?: boolean; joined?: boolean; color?: string }>(
+              frame.payload)
             if (p.userId) {
               if (p.left) { this.presence.delete(p.userId); this.peers.delete(p.userId) }
-              else this.presence.set(p.userId, p)
+              else {
+                if (p.color) this.peers.set(p.userId, { color: p.color })
+                if (!p.joined) this.presence.set(p.userId, p)
+              }
             }
             break
           }

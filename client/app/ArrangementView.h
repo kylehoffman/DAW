@@ -34,9 +34,15 @@ public:
             g.setColour(juce::Colour(0xff272c33));
             g.fillRect(row.withTrimmedBottom(1));
 
-            g.setColour(juce::Colour(0xff323942));
+            const bool selected = state.selectedTrack() == t.id;
+            g.setColour(selected ? juce::Colour(0xff3d4a5c) : juce::Colour(0xff323942));
             g.fillRect(0, y, kHeaderWidth, kTrackHeight - 1);
-            g.setColour(juce::Colours::white.withAlpha(0.85f));
+            if (selected) // unmistakable: brighter header + accent edge
+            {
+                g.setColour(juce::Colour(0xff5a8fd6));
+                g.fillRect(0, y, 3, kTrackHeight - 1);
+            }
+            g.setColour(juce::Colours::white.withAlpha(selected ? 1.0f : 0.85f));
             g.setFont(13.0f);
             g.drawText(t.id, 10, y, kHeaderWidth - 44, kTrackHeight, juce::Justification::centredLeft);
 
@@ -104,20 +110,42 @@ public:
         const int row = e.y / kTrackHeight;
         if (row < 0 || row >= (int) state.model.tracks.size()) return;
         const auto& t = state.model.tracks[(size_t) row];
-        if (e.x < kHeaderWidth) // header: monitor chip, else select
+        if (e.x < kHeaderWidth) // header: menu / monitor chip / select
         {
+            if (e.mods.isPopupMenu())
+            {
+                juce::PopupMenu menu;
+                menu.addItem("Delete track", [this, trackId = t.id] {
+                    state.removeTrack(trackId);
+                });
+                menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
+                return;
+            }
             if (monitorChipRect(row * kTrackHeight).contains(e.getPosition()))
             {
                 state.toggleMonitor(t.id); // §4.4: exclusive, local-only
                 repaint();
                 return;
             }
+            state.selectTrack(t.id); // record target + visible highlight
             if (onTrackSelected) onTrackSelected(t.id);
             return;
         }
         for (const auto& c : t.clips)
             if (clipRect(c, row * kTrackHeight).contains(e.getPosition()))
             {
+                if (e.mods.isPopupMenu()) // clip context menu
+                {
+                    juce::PopupMenu menu;
+                    menu.addItem("Delete clip", [this, tid = t.id, cid = c.id] {
+                        state.removeClip(tid, cid); // lock-guarded + undoable
+                    });
+                    menu.addItem("Copy clip", [this, tid = t.id, cid = c.id] {
+                        state.copyClip(tid, cid);
+                    });
+                    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
+                    return;
+                }
                 if (e.getNumberOfClicks() == 2) // double-click = split at point
                 {
                     state.splitClipAt(t.id, c.id, xToSample(e.x));
@@ -130,6 +158,16 @@ public:
                 dragOriginStart = c.start;
                 return;
             }
+        if (e.mods.isPopupMenu()) // empty lane: paste here
+        {
+            juce::PopupMenu menu;
+            menu.addItem(1, "Paste clip", state.hasClipboard());
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
+                               [this, tid = t.id, at = xToSample(e.x)](int choice) {
+                                   if (choice == 1) state.pasteClip(tid, at);
+                               });
+            return;
+        }
         // click on empty lane: seek + share cursor
         const auto sample = xToSample(e.x);
         state.engine.transport().seek(sample);

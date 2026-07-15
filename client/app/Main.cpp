@@ -55,7 +55,7 @@ public:
                 recordButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff444444));
             }
             else if (!state.model.tracks.empty()
-                     && state.startRecording(state.model.tracks.front().id))
+                     && state.startRecording(recordTargetTrack()))
             {
                 recordButton.setButtonText("Stop");
                 recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::darkred);
@@ -73,7 +73,10 @@ public:
 
         for (auto* b : { &playButton, &rewindButton, &addTrackButton,
                          &recordButton, &saveButton, &historyButton, &settingsButton })
+        {
+            b->setWantsKeyboardFocus(false); // space must reach keyPressed, not buttons
             addAndMakeVisible(b);
+        }
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
         addAndMakeVisible(chainPanel);
@@ -121,7 +124,32 @@ public:
             return true;
         }
         if (key == juce::KeyPress('s', cmd, 0)) { state.performSave(); return true; } // §7.2
+        if (key == juce::KeyPress(juce::KeyPress::spaceKey))
+        {
+            // space = play/stop; a quick double-tap also rewinds to the start
+            const auto now = juce::Time::getMillisecondCounter();
+            const bool doubleTap = now - lastSpacePress < 400;
+            lastSpacePress = now;
+            auto& t = state.engine.transport();
+            if (doubleTap)
+            {
+                t.playing = false;
+                t.seek(0);
+            }
+            else t.playing = !t.playing.load();
+            playButton.setButtonText(t.playing.load() ? "Stop" : "Play");
+            arrangement.repaint();
+            return true;
+        }
         return false;
+    }
+
+    /** Record lands on the selected track when it still exists, else track 1. */
+    std::string recordTargetTrack() const
+    {
+        for (const auto& t : state.model.tracks)
+            if (t.id == state.selectedTrack()) return t.id;
+        return state.model.tracks.front().id;
     }
 
     void showHistory()
@@ -167,6 +195,7 @@ private:
     juce::String statusText;
     juce::String toastText;
     uint32_t toastUntil = 0;
+    uint32_t lastSpacePress = 0;
 };
 
 class DawApplication : public juce::JUCEApplication

@@ -320,6 +320,42 @@ static void testUndoEngine()
     }
 }
 
+static void testTrackDeleteUndo()
+{
+    section("6. Track delete: selective inverse restores the whole subtree");
+    ProjectDoc a("alice"), b("bob");
+    makeFixture(a);
+    a.addPluginSlot("t1", "fx1", "TestGain", "DAW", 1.0);
+    a.setPluginParam("t1", "fx1", 0, 0.375);
+    a.setMixer("t1", -4.5, 0.25);
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+
+    UndoEngine undo(a);
+    undo.record(a.removeTrack("t1"));
+    check(!a.trackVar("t1").isObject() && a.toModel().tracks.size() == 1, "track deleted");
+
+    auto r = undo.undo();
+    check(r.applied == 1, "undo applied the track restore");
+    const auto m = a.toModel();
+    const TrackModel* t1 = nullptr;
+    for (const auto& t : m.tracks) if (t.id == "t1") t1 = &t;
+    check(t1 != nullptr && t1->clips.size() == 2
+              && t1->chain.size() == 1 && t1->chain[0].id == "fx1"
+              && t1->chain[0].params.count(0) && t1->chain[0].params.at(0) == 0.375
+              && std::abs(t1->gainDb + 4.5f) < 1e-5f && std::abs(t1->pan - 0.25f) < 1e-5f,
+          "restored track has clips, chain slot, params, and mixer intact");
+    check(t1 != nullptr && !t1->clips.empty() && t1->clips[0].assetRef == "asset-guitar-di",
+          "restored clips keep their asset refs");
+
+    // redo removes it again; replicas converge through the whole cycle
+    undo.redo();
+    check(!a.trackVar("t1").isObject(), "redo re-deletes the track");
+    undo.undo();
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    a.doc().applyUpdate(b.doc().diffSince(a.doc().stateVector()));
+    check(a.canonicalJson() == b.canonicalJson(), "replicas converge after delete/undo/redo/undo");
+}
+
 int main(int argc, char** argv)
 {
     std::printf("P1 CRDT state-layer tests (yrs %s)\n", "v0.26.0");
@@ -338,6 +374,7 @@ int main(int argc, char** argv)
     testModelOrderStability();
     testClipOps();
     testUndoEngine();
+    testTrackDeleteUndo();
 
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

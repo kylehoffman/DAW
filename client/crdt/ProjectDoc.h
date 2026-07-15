@@ -313,6 +313,90 @@ public:
         });
     }
 
+    /** Whole track as a plain var (clips/chain/mixer/freeze included);
+        void() if absent. The selective inverse for track deletion. */
+    juce::var trackVar(const std::string& trackId) const
+    {
+        Branch* projectMap = const_cast<ProjectDoc*>(this)->doc_.rootMap("project");
+        YTransaction* txn = doc_.readTxn();
+        juce::var out;
+        if (Branch* tracks = YrsDoc::childMap(projectMap, txn, "tracks"))
+        {
+            const std::string j = YrsDoc::jsonAt(tracks, txn, trackId.c_str());
+            if (!j.empty()) out = juce::JSON::parse(juce::String(j));
+        }
+        YrsDoc::closeTxn(txn);
+        return out;
+    }
+
+    /** Delete a whole track, capturing its full subtree as the inverse. */
+    EditRecord removeTrack(const std::string& trackId)
+    {
+        EditRecord rec { "remove track" };
+        const juce::var snapshot = trackVar(trackId);
+        if (snapshot.isObject()) rec.removedTracks.push_back(snapshot);
+        removeTrackRaw(trackId);
+        return rec;
+    }
+
+    /** Remove without capturing an inverse (undo engine internal). */
+    void removeTrackRaw(const std::string& trackId)
+    {
+        Branch* projectMap = doc_.rootMap("project");
+        doc_.transact(origin_, [&](YTransaction* txn) {
+            if (Branch* tracks = YrsDoc::childMap(projectMap, txn, "tracks"))
+                ymap_remove(tracks, txn, trackId.c_str());
+        });
+    }
+
+    /** Rebuild a deleted track from its plain-data snapshot, through the
+        same tested primitives normal edits use (no generic recursion). */
+    void restoreTrackVar(const juce::var& t)
+    {
+        const std::string id = t.getProperty("id", "").toString().toStdString();
+        if (id.empty()) return;
+        addTrack(id, t.getProperty("name", "").toString().toStdString(),
+                 (double) t.getProperty("ord", 0.0));
+
+        const juce::var mixer = t.getProperty("mixer", juce::var());
+        setMixer(id, (double) mixer.getProperty("gain", 0.0),
+                 (double) mixer.getProperty("pan", 0.0));
+
+        if (auto* clips = t.getProperty("clips", juce::var()).getDynamicObject())
+            for (const auto& c : clips->getProperties())
+                insertClipVar(id, c.value);
+
+        if (auto* chain = t.getProperty("chain", juce::var()).getDynamicObject())
+            for (const auto& sp : chain->getProperties())
+            {
+                const juce::var& s = sp.value;
+                const auto ident = juce::JSON::parse(s.getProperty("ident", "{}").toString());
+                const std::string slotId = s.getProperty("id", "").toString().toStdString();
+                addPluginSlot(id, slotId,
+                              ident.getProperty("name", "").toString().toStdString(),
+                              ident.getProperty("vendor", "").toString().toStdString(),
+                              (double) s.getProperty("ord", 0.0));
+                if (auto* params = s.getProperty("params", juce::var()).getDynamicObject())
+                    for (const auto& pp : params->getProperties())
+                        setPluginParam(id, slotId, pp.name.toString().getIntValue(),
+                                       (double) pp.value);
+                const juce::var blob = s.getProperty("stateBlob", juce::var());
+                const auto blobRef = blob.getProperty("assetRef", juce::var());
+                if (blobRef.isString() && blobRef.toString().isNotEmpty())
+                    setPluginBlob(id, slotId, blobRef.toString().toStdString(),
+                                  (int64_t) blob.getProperty("version", 0));
+            }
+
+        const juce::var fr = t.getProperty("freeze", juce::var());
+        if (fr.isObject())
+            setTrackFreeze(id, fr.getProperty("stemRef", "").toString().toStdString(),
+                           (int64_t) fr.getProperty("stemStart", 0),
+                           (int64_t) fr.getProperty("stemLength", 0),
+                           (double) fr.getProperty("fromOrd", 0.0),
+                           (int64_t) fr.getProperty("version", 0),
+                           (bool) fr.getProperty("manual", false));
+    }
+
     /** Project-settings knob (synced; PLAN §9): tempo, trackSoftCap,
         autosaveMinutes, autosaveEdits, … */
     void setSetting(const char* key, double value)

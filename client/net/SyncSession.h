@@ -237,8 +237,18 @@ private:
                 const auto msg = parseJson(payload);
                 const auto userId = msg.getProperty("userId", "").toString();
                 if (userId.isEmpty()) break;
-                if ((bool) msg.getProperty("left", false)) peers_.erase(userId);
-                else peers_[userId].lastMessage = msg;
+                if ((bool) msg.getProperty("left", false))
+                    peers_.erase(userId);
+                else
+                {
+                    auto& peer = peers_[userId];
+                    // presence self-describes the sender's color (join order
+                    // no longer matters for cursor visibility)
+                    const auto color = msg.getProperty("color", "").toString();
+                    if (color.isNotEmpty()) peer.color = color;
+                    if (!(bool) msg.getProperty("joined", false))
+                        peer.lastMessage = msg; // join announce carries no cursor
+                }
                 if (onPresenceChange) onPresenceChange();
                 break;
             }

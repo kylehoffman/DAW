@@ -158,6 +158,16 @@ private:
         }
         for (auto it = rec.fields.rbegin(); it != rec.fields.rend(); ++it)
             revertField(*it, /*toBefore=*/true, report);
+        for (const auto& t : rec.removedTracks)
+        {
+            const std::string id = t.getProperty("id", "").toString().toStdString();
+            if (!doc_.trackVar(id).isObject())
+            {
+                doc_.restoreTrackVar(t);
+                ++report.applied;
+            }
+            else report.skippedStructural.push_back(id + " (track id exists)");
+        }
     }
 
     /** Redo: the mirror image, in forward order. */
@@ -187,6 +197,16 @@ private:
         }
         for (const auto& f : rec.fields)
             revertField(f, /*toBefore=*/false, report);
+        for (const auto& t : rec.removedTracks) // redo of a track delete
+        {
+            const std::string id = t.getProperty("id", "").toString().toStdString();
+            if (doc_.trackVar(id).isObject())
+            {
+                doc_.removeTrackRaw(id);
+                ++report.applied;
+            }
+            else report.skippedStructural.push_back(id + " (track already gone)");
+        }
     }
 
     void revertField(const FieldEdit& f, bool toBefore, UndoReport& report)
