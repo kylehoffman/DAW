@@ -26,6 +26,11 @@ export class SyncClient {
   /** objectId -> holder userId, mirrored from server lock fan-out. */
   readonly locks = new Map<string, string>()
   onLockDenied: ((objectId: string, holder: string) => void) | null = null
+  // §7.2 versions
+  onSaved: ((version: unknown) => void) | null = null
+  onVersions: ((list: unknown[]) => void) | null = null
+  onVersionData: ((id: string, data: Uint8Array) => void) | null = null
+  onRestored: ((projectId: string) => void) | null = null
   private ws: WebSocket | null = null
   private connected = false
   private readonly origin: string
@@ -74,8 +79,16 @@ export class SyncClient {
               if (full.byteLength > 2) ws.send(encodeFrame(Channel.Ops, full))
               resolve()
             } else if (msg.type === 'error') {
-              reject(new Error(`${msg.code}: ${msg.message}`))
-              ws.close()
+              if (!this.connected) { reject(new Error(`${msg.code}: ${msg.message}`)); ws.close() }
+            } else if ((msg as { type: string }).type === 'saved') {
+              this.onSaved?.((msg as unknown as { version: unknown }).version)
+            } else if ((msg as { type: string }).type === 'versions') {
+              this.onVersions?.((msg as unknown as { list: unknown[] }).list)
+            } else if ((msg as { type: string }).type === 'version') {
+              const m = msg as unknown as { id: string; data: string }
+              this.onVersionData?.(m.id, b64.decode(m.data))
+            } else if ((msg as { type: string }).type === 'restored') {
+              this.onRestored?.((msg as unknown as { projectId: string }).projectId)
             }
             break
           }
@@ -117,6 +130,10 @@ export class SyncClient {
   sendLock(action: 'acquire' | 'renew' | 'release', objectId: string, objectKind: LockKind = 'clip'): void {
     if (this.connected && this.ws)
       this.ws.send(encodeJsonFrame(Channel.Lock, { action, objectId, objectKind }))
+  }
+
+  sendControl(obj: Record<string, unknown>): void {
+    if (this.connected && this.ws) this.ws.send(encodeJsonFrame(Channel.Control, obj))
   }
 
   disconnect(): Promise<void> {

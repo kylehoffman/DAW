@@ -7,6 +7,8 @@
 #include "AppState.h"
 #include "ArrangementView.h"
 #include "ChainPanel.h"
+#include "HistoryPanel.h"
+#include "SettingsPanel.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 
 namespace daw::app
@@ -63,9 +65,19 @@ public:
         monitorButton.onClick = [this] {
             state.setMonitoring(monitorButton.getToggleState()); // local-only (§4.4)
         };
+        saveButton.onClick = [this] { state.performSave(); };
+        historyButton.onClick = [this] { showHistory(); };
+        settingsButton.onClick = [this] {
+            juce::DialogWindow::LaunchOptions opts;
+            opts.content.setOwned(new SettingsPanel(state));
+            opts.dialogTitle = "Settings";
+            opts.dialogBackgroundColour = juce::Colour(0xff1a1e23);
+            opts.launchAsync();
+        };
 
         for (auto* b : { &playButton, &rewindButton, &addTrackButton,
-                         &recordButton, &monitorButton })
+                         &recordButton, &monitorButton, &saveButton, &historyButton,
+                         &settingsButton })
             addAndMakeVisible(b);
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
@@ -93,6 +105,12 @@ public:
         recordButton.setBounds(bar.removeFromLeft(70));
         bar.removeFromLeft(6);
         monitorButton.setBounds(bar.removeFromLeft(90));
+        bar.removeFromLeft(6);
+        saveButton.setBounds(bar.removeFromLeft(60));
+        bar.removeFromLeft(6);
+        historyButton.setBounds(bar.removeFromLeft(70));
+        bar.removeFromLeft(6);
+        settingsButton.setBounds(bar.removeFromLeft(70));
         status.setBounds(bar);
         chainPanel.setBounds(r.removeFromRight(ChainPanel::kWidth));
         arrangement.setBounds(r);
@@ -109,7 +127,18 @@ public:
             state.performRedo();
             return true;
         }
+        if (key == juce::KeyPress('s', cmd, 0)) { state.performSave(); return true; } // §7.2
         return false;
+    }
+
+    void showHistory()
+    {
+        juce::DialogWindow::LaunchOptions opts;
+        opts.content.setOwned(new HistoryPanel(state));
+        opts.dialogTitle = "Version history";
+        opts.dialogBackgroundColour = juce::Colour(0xff1a1e23);
+        opts.resizable = true;
+        opts.launchAsync();
     }
 
 private:
@@ -139,6 +168,8 @@ private:
     ChainPanel chainPanel;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
     juce::TextButton recordButton { "Rec" }, monitorButton { "Monitor" };
+    juce::TextButton saveButton { "Save" }, historyButton { "History" },
+                     settingsButton { "Settings" };
     juce::Label status;
     juce::String statusText;
     juce::String toastText;
@@ -153,6 +184,19 @@ public:
 
     void initialise(const juce::String&) override
     {
+        // P6 hardening: crash reports for the beta feedback loop. The op log
+        // means a crash never loses edits; this tells us WHY it crashed.
+        juce::SystemStats::setApplicationCrashHandler([](void*) {
+            const auto log = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                .getChildFile("Library/Logs/DAW")
+                .getChildFile("crash-" + juce::Time::getCurrentTime()
+                                             .formatted("%Y%m%d-%H%M%S") + ".txt");
+            log.getParentDirectory().createDirectory();
+            log.replaceWithText("DAW crash @ " + juce::Time::getCurrentTime().toString(true, true)
+                                + "\nOS: " + juce::SystemStats::getOperatingSystemName()
+                                + "\n\nBacktrace:\n" + juce::SystemStats::getStackBacktrace());
+        });
+
         const auto args = juce::JUCEApplication::getCommandLineParameterArray();
         const juce::String userId = args.size() > 0 ? args[0]
             : juce::SystemStats::getLogonName() + "-" + juce::String(juce::Random().nextInt(1000));

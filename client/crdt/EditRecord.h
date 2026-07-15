@@ -58,6 +58,9 @@ struct UndoReport
     std::vector<std::string> skippedFields;
     // structural skips: restore target track gone, or clip id already absent
     std::vector<std::string> skippedStructural;
+    // §7.3: inverse collided with a lock another user now holds — surfaced,
+    // never forced. objectId -> holder
+    std::vector<std::pair<std::string, std::string>> lockCollisions;
 };
 
 } // namespace daw::crdt

@@ -5,3 +5,4 @@ client/build/
 client/vendor/y-crdt/target/
 server/*.oplog
 build/
+server/data/

@@ -86,7 +86,34 @@ Rough relative size (same team): P0 ~4–6 wk · P1 ~6–8 wk · P2+P3
 
 ## 3. Phases in detail
 
-> **Status:** P4 core complete — sandboxed plugins green (see
+> **Status: all phases P0–P6 (buildable scope) complete.** The engineered
+> core of the product is done and green end-to-end: collaborative CRDT
+> editing with locks and per-user undo, recording with verified latency
+> compensation, sandboxed plugins with cross-machine state, stems for
+> plugin-less peers, offline render/freeze/export, save snapshots with
+> version history and restore-as-copy, autosave, settings in both scopes,
+> soft-cap, crash reporting, chaos-hardened server, CI workflow.
+>
+> **P6 delivered:** server-side version store (manual Cmd+S by any
+> collaborator + server-side autosave on project-setting knobs, 5 min /
+> 20 edits default), history browser with track/clip diff summary and
+> restore-as-copy (seeds a new project — history is never rewritten),
+> undo lock-collision surfacing (never forced through a peer's lock) +
+> configurable depth, §8 soft-cap warning, §9 settings panel,
+> crash-report handler, chaos suite (server killed mid-session → zero
+> loss, versions survive), GitHub Actions CI.
+>
+> **Deferred to v1.x (documented scope cuts, not regressions):** the MIDI
+> bundle (piano roll, MPE, MIDI learn, clock/MTC — PLAN §4.5), comping UX
+> over take lanes, loudness-normalized export presets, Windows parity (no
+> Windows machine), automation lanes, the 30-plugin compatibility matrix
+> and the closed-beta program itself (organizational, needs real bands).
+> The P6 exit criterion — a band producing a real song start-to-finish —
+> is now a matter of running the beta, not of missing engineering.
+>
+> Previous phase statuses below.
+>
+> ~~**Status:** P4 core complete~~ — sandboxed plugins green (see
 > [P4 exit-criteria evidence](#p4-exit-criteria-status)): out-of-process
 > scanner, one-plugin-per-process sandbox with SHM+semaphore audio bridge,
 > kill -9 recovery with state restore, per-param CRDT sync, sample-exact

@@ -23,6 +23,11 @@ public:
     explicit UndoEngine(ProjectDoc& doc, size_t maxDepth = 512)
         : doc_(doc), maxDepth_(maxDepth) {}
 
+    /** §7.3: when an inverse touches an object a peer currently holds a
+        lock on, it is skipped and surfaced (UndoReport.lockCollisions) —
+        never forced through the lock. Returns the holder, or empty. */
+    std::function<std::string(const std::string& objectId)> lockHolder;
+
     /** Group subsequent record() calls into one undo step (a drag gesture).
         Field edits to the same target coalesce: first `before` is kept,
         `after` tracks the latest value. */
@@ -131,7 +136,9 @@ private:
     {
         for (auto it = rec.added.rbegin(); it != rec.added.rend(); ++it)
         {
-            if (doc_.clipVar(it->trackId, it->clipId()).isObject())
+            if (const auto h = holderOf(it->clipId()); !h.empty())
+                report.lockCollisions.push_back({ it->clipId(), h });
+            else if (doc_.clipVar(it->trackId, it->clipId()).isObject())
             {
                 doc_.removeClipRaw(it->trackId, it->clipId());
                 ++report.applied;
@@ -140,7 +147,9 @@ private:
         }
         for (auto it = rec.removed.rbegin(); it != rec.removed.rend(); ++it)
         {
-            if (!doc_.clipVar(it->trackId, it->clipId()).isObject())
+            if (const auto h = holderOf(it->clipId()); !h.empty())
+                report.lockCollisions.push_back({ it->clipId(), h });
+            else if (!doc_.clipVar(it->trackId, it->clipId()).isObject())
             {
                 doc_.insertClipVar(it->trackId, it->clip);
                 ++report.applied;
@@ -156,7 +165,9 @@ private:
     {
         for (const auto& s : rec.removed)
         {
-            if (doc_.clipVar(s.trackId, s.clipId()).isObject())
+            if (const auto h = holderOf(s.clipId()); !h.empty())
+                report.lockCollisions.push_back({ s.clipId(), h });
+            else if (doc_.clipVar(s.trackId, s.clipId()).isObject())
             {
                 doc_.removeClipRaw(s.trackId, s.clipId());
                 ++report.applied;
@@ -165,7 +176,9 @@ private:
         }
         for (const auto& s : rec.added)
         {
-            if (!doc_.clipVar(s.trackId, s.clipId()).isObject())
+            if (const auto h = holderOf(s.clipId()); !h.empty())
+                report.lockCollisions.push_back({ s.clipId(), h });
+            else if (!doc_.clipVar(s.trackId, s.clipId()).isObject())
             {
                 doc_.insertClipVar(s.trackId, s.clip);
                 ++report.applied;
@@ -178,6 +191,12 @@ private:
 
     void revertField(const FieldEdit& f, bool toBefore, UndoReport& report)
     {
+        const std::string objectId = f.clipId.empty() ? f.trackId : f.clipId;
+        if (const auto holder = holderOf(objectId); !holder.empty())
+        {
+            report.lockCollisions.push_back({ objectId, holder });
+            return;
+        }
         const juce::var expected = toBefore ? f.after : f.before;
         const juce::var target = toBefore ? f.before : f.after;
         const juce::var current = doc_.readField(f);
@@ -187,8 +206,12 @@ private:
             ++report.applied;
         }
         else // a peer overwrote this field since: safe no-op, surfaced
-            report.skippedFields.push_back(
-                f.key + "@" + (f.clipId.empty() ? f.trackId : f.clipId));
+            report.skippedFields.push_back(f.key + "@" + objectId);
+    }
+
+    std::string holderOf(const std::string& objectId) const
+    {
+        return lockHolder ? lockHolder(objectId) : std::string();
     }
 
     ProjectDoc& doc_;

@@ -17,6 +17,7 @@ import {
 } from './protocol.js'
 import { LogStore } from './oplog.js'
 import { LockTable } from './locks.js'
+import { VersionStore, AutosaveTracker } from './versions.js'
 
 interface Client {
   ws: WebSocket
@@ -36,6 +37,8 @@ export interface SyncServerOptions {
   lockTtlMs?: number
   /** Expiry sweep cadence. */
   lockSweepMs?: number
+  /** Autosave fires only after this much edit silence (never mid-gesture). */
+  autosaveQuietMs?: number
 }
 
 export class SyncServer {
@@ -43,15 +46,55 @@ export class SyncServer {
   private readonly store: LogStore
   private readonly rooms = new Map<string, Set<Client>>()
   private readonly locks = new Map<string, LockTable>() // projectId -> table
+  private readonly versions: VersionStore
+  private readonly autosave = new Map<string, AutosaveTracker>()
   private readonly sweeper: ReturnType<typeof setInterval>
   private colorCounter = 0
 
   constructor(private readonly opts: SyncServerOptions) {
     this.store = new LogStore(opts.dataDir)
+    this.versions = new VersionStore(opts.dataDir)
     this.wss = new WebSocketServer({ port: opts.port })
     this.wss.on('connection', (ws) => this.onConnection(ws))
-    this.sweeper = setInterval(() => this.sweepLocks(), opts.lockSweepMs ?? 1000)
+    this.sweeper = setInterval(() => {
+      this.sweepLocks()
+      this.sweepAutosaves()
+    }, opts.lockSweepMs ?? 1000)
     this.sweeper.unref?.()
+  }
+
+  // ---- §7.2 versions --------------------------------------------------------
+
+  /** Autosave knobs are project settings (synced in the doc); defaults 5/20. */
+  private autosaveKnobs(projectId: string): { minutes: number; edits: number } {
+    const settings = this.store.open(projectId).doc.getMap('project').get('settings') as
+      | { get: (k: string) => unknown } | undefined
+    const num = (k: string, dflt: number) => {
+      const v = settings?.get(k)
+      return typeof v === 'number' && v > 0 ? v : dflt
+    }
+    return { minutes: num('autosaveMinutes', 5), edits: num('autosaveEdits', 20) }
+  }
+
+  private tracker(projectId: string): AutosaveTracker {
+    let t = this.autosave.get(projectId)
+    if (!t) { t = new AutosaveTracker(); this.autosave.set(projectId, t) }
+    return t
+  }
+
+  private saveVersion(projectId: string, name: string, author: string): void {
+    const meta = this.versions.save(projectId, this.store.open(projectId).diffFor(null),
+                                    name, author)
+    this.tracker(projectId).noteSaved()
+    this.broadcast(projectId, encodeJsonFrame(Channel.Control, { type: 'saved', version: meta }))
+  }
+
+  private sweepAutosaves(): void {
+    const quietMs = this.opts.autosaveQuietMs ?? 10_000
+    for (const [projectId, t] of this.autosave) {
+      const { minutes, edits } = this.autosaveKnobs(projectId)
+      if (t.due(minutes, edits, quietMs)) this.saveVersion(projectId, 'autosave', 'autosave')
+    }
   }
 
   private lockTable(projectId: string): LockTable {
@@ -105,6 +148,11 @@ export class SyncServer {
           const update = new Uint8Array(frame.payload) // copy out of ws buffer
           this.store.open(client.projectId).append(update)
           this.fanOut(client, encodeFrame(Channel.Ops, update))
+          this.tracker(client.projectId).noteEdit() // sweep decides when to save
+          break
+        }
+        case Channel.Control: {
+          this.handleControl(client, decodeJson<Record<string, unknown>>(frame.payload))
           break
         }
         case Channel.Presence: {
@@ -163,6 +211,44 @@ export class SyncServer {
 
     room.add(client)
     return client
+  }
+
+  /** Post-join control messages (§7.2 version operations). */
+  private handleControl(client: Client, msg: Record<string, unknown>): void {
+    const send = (obj: unknown) => client.ws.send(encodeJsonFrame(Channel.Control, obj))
+    switch (msg.type) {
+      case 'save': // Cmd+S from any collaborator
+        this.saveVersion(client.projectId,
+                         typeof msg.name === 'string' && msg.name ? msg.name : 'manual save',
+                         client.userId)
+        break
+      case 'versions':
+        send({ type: 'versions', list: this.versions.list(client.projectId) })
+        break
+      case 'version': {
+        const data = typeof msg.id === 'string'
+          ? this.versions.load(client.projectId, msg.id) : null
+        if (data) send({ type: 'version', id: msg.id, data: b64.encode(data) })
+        else send({ type: 'error', code: 'protocol', message: 'no such version' })
+        break
+      }
+      case 'restoreCopy': { // §7.2 restore-as-copy: seed a NEW project
+        const data = typeof msg.id === 'string'
+          ? this.versions.load(client.projectId, msg.id) : null
+        const newProjectId = typeof msg.newProjectId === 'string' && msg.newProjectId
+          ? msg.newProjectId : `${client.projectId}-restore-${Date.now().toString(36)}`
+        if (data === null)
+        {
+          send({ type: 'error', code: 'protocol', message: 'no such version' })
+          break
+        }
+        this.store.open(newProjectId).append(data)
+        send({ type: 'restored', projectId: newProjectId, fromVersion: msg.id })
+        break
+      }
+      default:
+        break
+    }
   }
 
   private handleLock(client: Client, req: LockRequest): void {

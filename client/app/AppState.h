@@ -46,6 +46,17 @@ public:
             handleLockDenied(objectId, holder);
         };
         session.onConnected = [this] { reconcileStagedEdits(); };
+        session.onSaved = [this](juce::var meta) {
+            toast(("saved: " + meta.getProperty("name", "?").toString() + " (by "
+                   + meta.getProperty("author", "?").toString() + ")").toStdString());
+        };
+
+        // §7.3 polish: undo never forces through a peer's lock
+        undo.lockHolder = [this](const std::string& objectId) -> std::string {
+            const auto it = session.locks().find(objectId);
+            return it != session.locks().end() && it->second != project.userId()
+                ? it->second : std::string();
+        };
 
         // chains resolve to live sandbox proxies (P4)
         compiler.resolveProcessor = [this](const std::string& slotId) -> engine::RtProcessor* {
@@ -102,6 +113,11 @@ public:
     void addTrack(const juce::String& name)
     {
         project.initProjectIfEmpty(sampleRate());
+        // §8 soft cap: warn above the project's threshold, never hard-block
+        const int cap = (int) (double) project.settingsVar().getProperty("trackSoftCap", 64.0);
+        if ((int) model.tracks.size() + 1 > cap)
+            toast("over the project's soft track cap (" + std::to_string(cap)
+                  + ") — added anyway; collaborators on weaker machines may struggle");
         double maxOrd = 0;
         for (const auto& t : model.tracks) maxOrd = std::max(maxOrd, t.ord);
         project.addTrack("t-" + juce::Uuid().toDashedString().substring(0, 8).toStdString(),
@@ -180,6 +196,62 @@ public:
     {
         report(undo.redo(), "redo");
         localEdited();
+    }
+
+    // ---- §7.2 save + version history ----------------------------------------
+
+    void performSave()
+    {
+        if (!session.isConnected()) { toast("offline — the op log still has everything"); return; }
+        session.saveVersion("save by " + juce::String(project.userId()));
+    }
+
+    /** Track/clip-level diff summary: a version's doc vs the current one. */
+    juce::String diffSummary(const crdt::Bytes& versionDocBytes) const
+    {
+        crdt::ProjectDoc old("diff-view");
+        old.doc().applyUpdate(versionDocBytes);
+        const auto oldModel = old.toModel();
+
+        const auto findTrack = [](const engine::ProjectModel& m, const std::string& id)
+            -> const engine::TrackModel* {
+            for (const auto& t : m.tracks) if (t.id == id) return &t;
+            return nullptr;
+        };
+        juce::String out;
+        int unchanged = 0;
+        for (const auto& t : model.tracks)
+        {
+            const auto* was = findTrack(oldModel, t.id);
+            if (was == nullptr) { out << "+ track " << t.id << " (" << (int) t.clips.size() << " clips)\n"; continue; }
+            int added = 0, removed = 0, changed = 0;
+            for (const auto& c : t.clips)
+            {
+                const engine::ClipModel* wc = nullptr;
+                for (const auto& oc : was->clips) if (oc.id == c.id) wc = &oc;
+                if (wc == nullptr) ++added;
+                else if (wc->start != c.start || wc->length != c.length
+                         || wc->gainDb != c.gainDb || wc->offset != c.offset) ++changed;
+            }
+            for (const auto& oc : was->clips)
+            {
+                bool still = false;
+                for (const auto& c : t.clips) if (c.id == oc.id) still = true;
+                if (!still) ++removed;
+            }
+            const bool mixerChanged = was->gainDb != t.gainDb || was->pan != t.pan;
+            const bool chainChanged = was->chain.size() != t.chain.size();
+            if (added || removed || changed || mixerChanged || chainChanged)
+                out << "~ track " << t.id << ": " << added << " clips added, " << removed
+                    << " removed, " << changed << " edited"
+                    << (mixerChanged ? ", mixer changed" : "")
+                    << (chainChanged ? ", chain changed" : "") << "\n";
+            else ++unchanged;
+        }
+        for (const auto& t : oldModel.tracks)
+            if (findTrack(model, t.id) == nullptr) out << "- track " << t.id << " (deleted since)\n";
+        if (unchanged > 0) out << juce::String(unchanged) << " track(s) unchanged\n";
+        return out.isEmpty() ? "no differences" : out;
     }
 
     // ---- plugin chain (P4 UI): slots, params, editor, chips, freeze ---------
@@ -333,7 +405,8 @@ public:
     SystemConfig config; // per-machine (§9); never enters the CRDT
     crdt::ProjectDoc project;
     net::SyncSession session;
-    crdt::UndoEngine undo { project };
+    // undo depth is a per-user system setting (§7.3 "depth configurable")
+    crdt::UndoEngine undo { project, (size_t) juce::jmax(8, (int) config.get("undoDepth", 512)) };
     engine::Recorder recorder;
     std::unique_ptr<net::TransferManager> transfers;
     plugins::PluginCatalog catalog;
@@ -451,7 +524,13 @@ private:
 
     void report(const crdt::UndoReport& r, const char* what)
     {
-        if (!r.skippedFields.empty() || !r.skippedStructural.empty())
+        if (!r.lockCollisions.empty()) // §7.3: surfaced, never forced
+            toast(std::string(what) + " skipped \"" + r.lockCollisions.front().first
+                  + "\" — locked by " + r.lockCollisions.front().second
+                  + (r.lockCollisions.size() > 1
+                         ? " (+" + std::to_string(r.lockCollisions.size() - 1) + " more)" : "")
+                  + "; try again when they finish");
+        else if (!r.skippedFields.empty() || !r.skippedStructural.empty())
             toast(std::string(what) + ": " + std::to_string(r.skippedFields.size()
                   + r.skippedStructural.size()) + " item(s) changed by a peer, skipped");
     }

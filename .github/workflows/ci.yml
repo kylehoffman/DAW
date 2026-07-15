@@ -1,0 +1,66 @@
+# P6 hardening: CI — server suites (fast, every push) + full client build
+# with headless + orchestrated tests on macOS.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - name: server suites (integration, locks, fuzz, assets, versions, chaos)
+        run: >
+          node --import tsx --test
+          test/integration.test.ts test/locks.test.ts test/fuzz.test.ts
+          test/assets.test.ts test/versions.test.ts test/chaos.test.ts
+
+  client:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: cd server && npm ci
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build yrs FFI (vendored y-crdt @ v0.26.0)
+        run: cd client/vendor/y-crdt && cargo build --release -p yffi
+      - name: configure + build client targets
+        run: |
+          cd client
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j3
+      - name: headless suites
+        run: |
+          ./client/build/engine_tests_artefacts/Release/engine_tests
+          ./client/build/recording_tests_artefacts/Release/recording_tests
+          ./client/build/crdt_tests_artefacts/Release/crdt_tests /tmp/ci-interop
+      - name: sandbox + chain + offline (TestGain fixture)
+        run: |
+          HOST=client/build/plugin_host_artefacts/Release/plugin_host
+          TG=client/build/TestGain_artefacts/Release/VST3/TestGain.vst3
+          ./client/build/sandbox_tests_artefacts/Release/sandbox_tests "$HOST" "$TG"
+          ./client/build/plugin_chain_tests_artefacts/Release/plugin_chain_tests "$HOST" "$TG"
+          ./client/build/offline_render_tests_artefacts/Release/offline_render_tests "$HOST" "$TG"
+      - name: orchestrated suites (real servers)
+        run: |
+          ./client/tests/run_e2e.sh
+          ./client/tests/run_transfer_tests.sh
+          ./client/tests/run_render_tests.sh

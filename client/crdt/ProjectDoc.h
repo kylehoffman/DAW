@@ -312,6 +312,29 @@ public:
         });
     }
 
+    /** Project-settings knob (synced; PLAN §9): tempo, trackSoftCap,
+        autosaveMinutes, autosaveEdits, … */
+    void setSetting(const char* key, double value)
+    {
+        Branch* projectMap = doc_.rootMap("project");
+        doc_.transact(origin_, [&](YTransaction* txn) {
+            if (Branch* settings = YrsDoc::childMap(projectMap, txn, "settings"))
+            {
+                YInput v = yinput_float(value);
+                ymap_insert(settings, txn, key, &v);
+            }
+        });
+    }
+
+    juce::var settingsVar() const
+    {
+        Branch* projectMap = const_cast<ProjectDoc*>(this)->doc_.rootMap("project");
+        YTransaction* txn = doc_.readTxn();
+        const auto v = juce::JSON::parse(juce::String(YrsDoc::jsonAt(projectMap, txn, "settings")));
+        YrsDoc::closeTxn(txn);
+        return v;
+    }
+
     /** §5.3 freeze / auto-stem state on a track. Fields are LWW; `version`
         increments per re-render so peers pick the newest stem. Not in the
         undo history (a render is derived data, not an edit). */

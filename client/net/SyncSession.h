@@ -36,6 +36,11 @@ public:
     std::function<void()> onPresenceChange;        // peers_ / presence updated
     std::function<void(juce::String)> onError;
     std::function<void()> onConnected;             // welcome received (first or re-)
+    // §7.2 versions
+    std::function<void(juce::var meta)> onSaved;                       // any collaborator saved
+    std::function<void(juce::var list)> onVersions;                    // versions listing
+    std::function<void(juce::String id, Bytes data)> onVersionData;    // one snapshot's doc bytes
+    std::function<void(juce::String projectId)> onRestored;            // restore-as-copy done
     // lock channel (C2): server verdicts land here
     std::function<void(const std::string& objectId, const std::string& holder)> onLockDenied;
     std::function<void()> onLocksChanged;          // locks_ table updated (repaint)
@@ -110,6 +115,34 @@ public:
         sendJson(Channel::Lock, juce::var(msg));
     }
 
+    // ---- §7.2 version operations ---------------------------------------------
+    void saveVersion(const juce::String& name)
+    {
+        sendControl([&](juce::DynamicObject& o) {
+            o.setProperty("type", "save");
+            o.setProperty("name", name);
+        });
+    }
+    void requestVersions()
+    {
+        sendControl([](juce::DynamicObject& o) { o.setProperty("type", "versions"); });
+    }
+    void requestVersion(const juce::String& id)
+    {
+        sendControl([&](juce::DynamicObject& o) {
+            o.setProperty("type", "version");
+            o.setProperty("id", id);
+        });
+    }
+    void restoreAsCopy(const juce::String& id, const juce::String& newProjectId = {})
+    {
+        sendControl([&](juce::DynamicObject& o) {
+            o.setProperty("type", "restoreCopy");
+            o.setProperty("id", id);
+            if (newProjectId.isNotEmpty()) o.setProperty("newProjectId", newProjectId);
+        });
+    }
+
     void disconnect() { ws_.close(); connected_ = false; }
 
 private:
@@ -139,6 +172,27 @@ private:
                     lastSynced_ = project_.doc().stateVector();
                     if (onConnected) onConnected();
                     if (onPresenceChange) onPresenceChange();
+                }
+                else if (type == "saved")
+                {
+                    if (onSaved) onSaved(msg.getProperty("version", juce::var()));
+                }
+                else if (type == "versions")
+                {
+                    if (onVersions) onVersions(msg.getProperty("list", juce::var()));
+                }
+                else if (type == "version")
+                {
+                    juce::MemoryOutputStream decoded;
+                    juce::Base64::convertFromBase64(decoded, msg.getProperty("data", "").toString());
+                    const auto* p = (const uint8_t*) decoded.getData();
+                    if (onVersionData)
+                        onVersionData(msg.getProperty("id", "").toString(),
+                                      Bytes(p, p + decoded.getDataSize()));
+                }
+                else if (type == "restored")
+                {
+                    if (onRestored) onRestored(msg.getProperty("projectId", "").toString());
                 }
                 else if (type == "error" && onError)
                     onError(msg.getProperty("code", "").toString() + ": "
@@ -200,6 +254,14 @@ private:
         frame.push_back((uint8_t) channel);
         frame.insert(frame.end(), payload.begin(), payload.end());
         ws_.sendBinary(frame);
+    }
+
+    void sendControl(const std::function<void(juce::DynamicObject&)>& fill)
+    {
+        if (!connected_) return;
+        auto* o = new juce::DynamicObject();
+        fill(*o);
+        sendJson(Channel::Control, juce::var(o));
     }
 
     void sendJson(Channel channel, const juce::var& v)
