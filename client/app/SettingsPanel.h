@@ -24,13 +24,30 @@ public:
         addField(autosaveEdits, "autosave every (edits)", settings.getProperty("autosaveEdits", 20.0));
         addRow(systemHeader, "THIS MACHINE ONLY");
         addField(undoDepth, "undo depth (restart to apply)", state.config.get("undoDepth", 512.0));
-        monitorDefault.setButtonText("monitoring on at launch");
-        monitorDefault.setToggleState(state.config.monitorByDefault(), juce::dontSendNotification);
-        addAndMakeVisible(monitorDefault);
+
+        // buffer size: the device's real available sizes, applied LIVE so
+        // latency can be auditioned with an instrument plugged in
+        bufferLabel.setText("audio buffer size", juce::dontSendNotification);
+        bufferLabel.setFont(juce::FontOptions(12.0f));
+        addAndMakeVisible(bufferLabel);
+        addAndMakeVisible(bufferCombo);
+        refreshBufferCombo();
+        bufferCombo.onChange = [this] {
+            const int requested = bufferCombo.getSelectedId();
+            if (requested <= 0) return;
+            const int granted = state.setBufferSize(requested);
+            refreshBufferCombo(); // device may round; re-read reality
+            latencyReadout.setText(latencyText(), juce::dontSendNotification);
+            juce::ignoreUnused(granted);
+        };
+        latencyReadout.setText(latencyText(), juce::dontSendNotification);
+        latencyReadout.setFont(juce::FontOptions(11.0f));
+        latencyReadout.setColour(juce::Label::textColourId, juce::Colours::white.withAlpha(0.6f));
+        addAndMakeVisible(latencyReadout);
 
         apply.onClick = [this] { applyAll(); };
         addAndMakeVisible(apply);
-        setSize(380, 300);
+        setSize(400, 330);
     }
 
     void resized() override
@@ -44,7 +61,13 @@ public:
         for (auto* f : { &tempo, &trackCap, &autosaveMin, &autosaveEdits }) place(f->row);
         place(systemHeader, 18);
         place(undoDepth.row);
-        place(monitorDefault);
+        {
+            auto row = r.removeFromTop(24);
+            bufferLabel.setBounds(row.removeFromLeft(220));
+            bufferCombo.setBounds(row.removeFromLeft(160));
+            r.removeFromTop(6);
+        }
+        place(latencyReadout, 18);
         apply.setBounds(r.removeFromTop(28).removeFromRight(100));
     }
 
@@ -78,6 +101,27 @@ private:
         addAndMakeVisible(f.row);
     }
 
+    void refreshBufferCombo()
+    {
+        bufferCombo.clear(juce::dontSendNotification);
+        auto* dev = state.deviceManager.getCurrentAudioDevice();
+        const double sr = dev != nullptr ? dev->getCurrentSampleRate() : 48000.0;
+        const int current = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
+        for (const int n : state.availableBufferSizes())
+            bufferCombo.addItem(juce::String(n) + " samples ("
+                                    + juce::String(1000.0 * n / sr, 1) + " ms)", n);
+        if (current > 0) bufferCombo.setSelectedId(current, juce::dontSendNotification);
+    }
+
+    juce::String latencyText() const
+    {
+        auto* dev = state.deviceManager.getCurrentAudioDevice();
+        if (dev == nullptr) return "no audio device";
+        const double sr = dev->getCurrentSampleRate();
+        const int rt = dev->getInputLatencyInSamples() + dev->getOutputLatencyInSamples();
+        return "reported round-trip: " + juce::String(1000.0 * rt / sr, 2) + " ms";
+    }
+
     void applyAll()
     {
         // project scope: LWW registers in the synced doc
@@ -86,9 +130,8 @@ private:
         state.project.setSetting("autosaveMinutes", autosaveMin.value.getText().getDoubleValue());
         state.project.setSetting("autosaveEdits", autosaveEdits.value.getText().getDoubleValue());
         state.session.flushLocal();
-        // system scope: local JSON
+        // system scope: local JSON (buffer size already applied+saved live)
         state.config.set("undoDepth", undoDepth.value.getText().getDoubleValue());
-        state.config.set("monitorByDefault", monitorDefault.getToggleState());
         if (auto* dw = findParentComponentOfClass<juce::DialogWindow>())
             dw->closeButtonPressed();
     }
@@ -96,7 +139,8 @@ private:
     AppState& state;
     juce::Label projectHeader, systemHeader;
     Field tempo, trackCap, autosaveMin, autosaveEdits, undoDepth;
-    juce::ToggleButton monitorDefault;
+    juce::Label bufferLabel, latencyReadout;
+    juce::ComboBox bufferCombo;
     juce::TextButton apply { "Apply" };
 };
 

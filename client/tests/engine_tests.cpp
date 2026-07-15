@@ -272,6 +272,82 @@ static void testPublishStormReclamation()
           "live delta=" + std::to_string(SnapshotCounters::live.load() - liveBefore));
 }
 
+static void testPerTrackMonitor()
+{
+    section("5. Per-track LIVE monitor: input through the chain (§4.4)");
+
+    struct HalfGain : RtProcessor
+    {
+        void process(float* const* ch, int numChannels, int n) override
+        {
+            for (int c = 0; c < numChannels; ++c)
+                juce::FloatVectorOperations::multiply(ch[c], 0.5f, n);
+        }
+    };
+    HalfGain half;
+
+    RenderRig rig(256);
+    rig.cache.put("assetA", constantBuffer(1, 48000, 0.2f));
+
+    ProjectModel m;
+    TrackModel mon;  mon.id = "mon";  mon.ord = 1;
+    ClipModel c; c.id = "c1"; c.assetRef = "assetA"; c.start = 0; c.length = 48000;
+    mon.clips.push_back(c);
+    PluginSlotModel slot; slot.id = "fx"; slot.ord = 1;
+    mon.chain.push_back(slot);
+    TrackModel other; other.id = "other"; other.ord = 2; // no chain, no monitor
+    ClipModel c2 = c; c2.id = "c2";
+    other.clips.push_back(c2);
+    m.tracks.push_back(mon);
+    m.tracks.push_back(other);
+
+    rig.compiler.resolveProcessor = [&](const std::string& id) -> RtProcessor* {
+        return id == "fx" ? &half : nullptr;
+    };
+    rig.compiler.resolveLatency = [](const std::string&) { return 0; };
+    rig.compiler.isMonitored = [](const TrackModel& t) { return t.id == "mon"; };
+    rig.compiler.compileAndPublish(m);
+
+    std::vector<float> live(256, 0.4f); // "guitar" input, one channel
+    const float* ins[1] = { live.data() };
+
+    // playing: monitored track = (clip 0.2 + input 0.4) * chain 0.5 = 0.3;
+    // other track = clip 0.2 untouched by input; both center pan unity
+    rig.engine.transport().playing = true;
+    rig.engine.transport().seek(0);
+    rig.engine.setLiveInput(ins, 1);
+    rig.render(256);
+    rig.engine.setLiveInput(nullptr, 0);
+    check(std::abs(rig.left[0] - (0.3f + 0.2f)) < 1e-5f,
+          "input mixes into the monitored track's chain only",
+          "L=" + std::to_string(rig.left[0]));
+
+    // no live input set: same snapshot renders clips only
+    rig.engine.transport().seek(0);
+    rig.render(256);
+    check(std::abs(rig.left[0] - (0.1f + 0.2f)) < 1e-5f,
+          "without live input the monitored chain hears clips only");
+
+    // transport STOPPED: monitor path still runs (noodling without playback)
+    rig.engine.transport().playing = false;
+    rig.engine.setLiveInput(ins, 1);
+    rig.render(256);
+    rig.engine.setLiveInput(nullptr, 0);
+    check(std::abs(rig.left[0] - 0.2f) < 1e-5f,
+          "stopped transport: input->chain audible (0.4*0.5), clips silent",
+          "L=" + std::to_string(rig.left[0]));
+
+    // RT-safety of the monitor path
+    gTrappedAllocs.store(0);
+    tlAllocTrapArmed = true;
+    rig.engine.setLiveInput(ins, 1);
+    for (int i = 0; i < 50; ++i) rig.render(256);
+    rig.engine.setLiveInput(nullptr, 0);
+    tlAllocTrapArmed = false;
+    check(gTrappedAllocs.load() == 0, "monitor path allocates nothing",
+          std::to_string(gTrappedAllocs.load()) + " trapped");
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -279,6 +355,7 @@ int main()
     testTransportAndLoop();
     testRtSafety();
     testPublishStormReclamation();
+    testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;
 }

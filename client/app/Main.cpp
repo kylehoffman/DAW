@@ -61,10 +61,6 @@ public:
                 recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::darkred);
             }
         };
-        monitorButton.setClickingTogglesState(true);
-        monitorButton.onClick = [this] {
-            state.setMonitoring(monitorButton.getToggleState()); // local-only (§4.4)
-        };
         saveButton.onClick = [this] { state.performSave(); };
         historyButton.onClick = [this] { showHistory(); };
         settingsButton.onClick = [this] {
@@ -76,8 +72,7 @@ public:
         };
 
         for (auto* b : { &playButton, &rewindButton, &addTrackButton,
-                         &recordButton, &monitorButton, &saveButton, &historyButton,
-                         &settingsButton })
+                         &recordButton, &saveButton, &historyButton, &settingsButton })
             addAndMakeVisible(b);
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
@@ -103,8 +98,6 @@ public:
         addTrackButton.setBounds(bar.removeFromLeft(90));
         bar.removeFromLeft(6);
         recordButton.setBounds(bar.removeFromLeft(70));
-        bar.removeFromLeft(6);
-        monitorButton.setBounds(bar.removeFromLeft(90));
         bar.removeFromLeft(6);
         saveButton.setBounds(bar.removeFromLeft(60));
         bar.removeFromLeft(6);
@@ -167,7 +160,7 @@ private:
     ArrangementView arrangement;
     ChainPanel chainPanel;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
-    juce::TextButton recordButton { "Rec" }, monitorButton { "Monitor" };
+    juce::TextButton recordButton { "Rec" };
     juce::TextButton saveButton { "Save" }, historyButton { "History" },
                      settingsButton { "Settings" };
     juce::Label status;

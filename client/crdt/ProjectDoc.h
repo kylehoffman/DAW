@@ -12,6 +12,7 @@
 #include "EditRecord.h"
 #include "../engine/Model.h"
 #include <juce_core/juce_core.h>
+#include <algorithm>
 
 namespace daw::crdt
 {
@@ -515,6 +516,26 @@ public:
                 }
                 model.tracks.push_back(std::move(tm));
             }
+        }
+
+        // Deterministic ordering. The map JSON above iterates a yrs HashMap,
+        // whose order legitimately varies BETWEEN READS — without this sort
+        // the UI's track rows reshuffle on every recompile (the "jumping
+        // tracks" bug). Same comparators the Compiler uses.
+        std::sort(model.tracks.begin(), model.tracks.end(),
+                  [](const engine::TrackModel& a, const engine::TrackModel& b) {
+                      return a.ord != b.ord ? a.ord < b.ord : a.id < b.id;
+                  });
+        for (auto& t : model.tracks)
+        {
+            std::sort(t.clips.begin(), t.clips.end(),
+                      [](const engine::ClipModel& a, const engine::ClipModel& b) {
+                          return a.start != b.start ? a.start < b.start : a.id < b.id;
+                      });
+            std::sort(t.chain.begin(), t.chain.end(),
+                      [](const engine::PluginSlotModel& a, const engine::PluginSlotModel& b) {
+                          return a.ord != b.ord ? a.ord < b.ord : a.id < b.id;
+                      });
         }
         return model;
     }

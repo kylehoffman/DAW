@@ -37,7 +37,6 @@ public:
     // typed convenience for the settings the app actually uses at P3
     juce::String preferredDevice() const { return get("audioDevice", "").toString(); }
     int bufferSize() const { return (int) get("bufferSize", 0); } // 0 = device default
-    bool monitorByDefault() const { return (bool) get("monitorByDefault", false); }
     juce::File assetCacheDir() const
     {
         const auto v = get("assetCacheDir", "").toString();

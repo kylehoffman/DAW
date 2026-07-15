@@ -23,6 +23,10 @@ public:
     std::function<RtProcessor*(const std::string& slotId)> resolveProcessor;
     std::function<int(const std::string& slotId)> resolveLatency;
 
+    /** §4.4 LIVE monitor (local-only, never in the CRDT): return true for
+        the track whose chain should hear the live input. */
+    std::function<bool(const TrackModel&)> isMonitored;
+
     /** §5.3 stem substitution policy. Return true to replace the track's
         clips + chain with its rendered stem (freeze / missing plugin).
         Default: manual freeze, or a stem exists and some chain slot doesn't
@@ -62,6 +66,7 @@ public:
             TrackNode node;
             node.gain = dbToLinear(tm->gainDb);
             node.pan = juce::jlimit(-1.0f, 1.0f, tm->pan);
+            node.monitor = isMonitored && isMonitored(*tm);
 
             // §5.3: substitute the rendered stem for clips + chain when the
             // policy says so and the stem audio is actually available; the

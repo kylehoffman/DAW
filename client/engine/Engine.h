@@ -40,6 +40,15 @@ public:
 
     Transport& transport() { return transport_; }
 
+    /** §4.4 LIVE monitor input. RT thread, once per callback BEFORE
+        render(); the pointers are only valid for that callback. Monitored
+        tracks mix this into their scratch ahead of the chain. */
+    void setLiveInput(const float* const* inputs, int numInputs) noexcept
+    {
+        liveIn_ = inputs;
+        liveInChannels_ = inputs != nullptr ? numInputs : 0;
+    }
+
     /** RT callback body. Output buffer must be stereo (2 channels). */
     void render(float* const* out, int numChannels, int numSamples) noexcept
     {
@@ -49,8 +58,16 @@ public:
         const Snapshot* snap = exchange_.acquire();
         lastRenderedVersion_.store(snap->version, std::memory_order_relaxed);
 
-        if (!transport_.playing.load(std::memory_order_relaxed) || numChannels < 2)
+        if (numChannels < 2)
             return;
+
+        if (!transport_.playing.load(std::memory_order_relaxed))
+        {
+            // stopped: monitored tracks still run live input -> chain
+            renderSpan(*snap, transport_.position.load(std::memory_order_relaxed),
+                       out, 0, juce::jmin(numSamples, kMaxBlock), /*monitorOnly=*/true);
+            return;
+        }
 
         int64_t pos = transport_.position.load(std::memory_order_relaxed);
         int rendered = 0;
@@ -60,7 +77,7 @@ public:
             if (snap->loopEnabled && pos < snap->loopEnd)
                 chunk = (int) juce::jmin<int64_t>(chunk, snap->loopEnd - pos);
 
-            renderSpan(*snap, pos, out, rendered, chunk);
+            renderSpan(*snap, pos, out, rendered, chunk, /*monitorOnly=*/false);
             pos += chunk;
             rendered += chunk;
 
@@ -74,25 +91,43 @@ public:
 
 private:
     void renderSpan(const Snapshot& snap, int64_t pos,
-                    float* const* out, int outOffset, int numSamples) noexcept
+                    float* const* out, int outOffset, int numSamples,
+                    bool monitorOnly) noexcept
     {
         int trackIndex = 0;
         for (const auto& track : snap.tracks)
         {
             const int ti = trackIndex++;
+            if (monitorOnly && !track.monitor)
+                continue; // transport stopped: only monitored tracks run
 
             // 1. mix clips dry (clip gain + fades only) into the track scratch
             float* s[2] = { scratch_[0].data(), scratch_[1].data() };
             juce::FloatVectorOperations::clear(s[0], numSamples);
             juce::FloatVectorOperations::clear(s[1], numSamples);
-            mixClips(track, pos, s, numSamples);
+            if (!monitorOnly)
+                mixClips(track, pos, s, numSamples);
+
+            // 1b. §4.4 LIVE monitor: add the live input so the chain hears
+            //     clips + input in ONE pass (how you hear your Archetype tone).
+            //     All input channels sum to both sides: a mono source (guitar
+            //     on input 2) lands centered; per-track input pick is v1.x.
+            if (track.monitor && liveInChannels_ > 0)
+                for (int ic = 0; ic < liveInChannels_; ++ic)
+                    if (liveIn_[ic] != nullptr)
+                    {
+                        juce::FloatVectorOperations::add(s[0], liveIn_[ic] + outOffset, numSamples);
+                        juce::FloatVectorOperations::add(s[1], liveIn_[ic] + outOffset, numSamples);
+                    }
 
             // 2. insert chain (sandboxed plugins; dead ones bypass inside)
             for (auto* proc : track.chain)
                 if (proc != nullptr) proc->process(s, 2, numSamples);
 
-            // 3. PDC: delay this track to align with the longest chain
-            if (track.delayComp > 0 && ti < kMaxPdcTracks)
+            // 3. PDC: delay this track to align with the longest chain.
+            //    Monitored tracks skip it — monitoring wants minimum latency,
+            //    alignment only matters for playback (§4.4).
+            if (!track.monitor && track.delayComp > 0 && ti < kMaxPdcTracks)
                 applyDelay(delays_[(size_t) ti],
                            (int) juce::jmin<int64_t>(track.delayComp, kMaxDelay - 1),
                            s, numSamples);
@@ -170,6 +205,8 @@ private:
     std::atomic<uint64_t> lastRenderedVersion_ { 0 };
     std::vector<float> scratch_[2];
     std::vector<DelayLine> delays_;
+    const float* const* liveIn_ = nullptr; // valid within one callback only
+    int liveInChannels_ = 0;
 };
 
 } // namespace daw::engine

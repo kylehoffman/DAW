@@ -38,7 +38,17 @@ public:
             g.fillRect(0, y, kHeaderWidth, kTrackHeight - 1);
             g.setColour(juce::Colours::white.withAlpha(0.85f));
             g.setFont(13.0f);
-            g.drawText(t.id, 10, y, kHeaderWidth - 16, kTrackHeight, juce::Justification::centredLeft);
+            g.drawText(t.id, 10, y, kHeaderWidth - 44, kTrackHeight, juce::Justification::centredLeft);
+
+            // §4.4 per-track monitor chip: lit while this track's chain hears
+            // the live input
+            const auto m = monitorChipRect(y);
+            const bool monitored = state.monitoredTrack() == t.id;
+            g.setColour(monitored ? juce::Colour(0xffd08a2b) : juce::Colour(0xff454d57));
+            g.fillRoundedRectangle(m.toFloat(), 3.0f);
+            g.setColour(monitored ? juce::Colours::black : juce::Colours::white.withAlpha(0.75f));
+            g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+            g.drawText("M", m, juce::Justification::centred);
 
             for (const auto& c : t.clips)
             {
@@ -94,8 +104,14 @@ public:
         const int row = e.y / kTrackHeight;
         if (row < 0 || row >= (int) state.model.tracks.size()) return;
         const auto& t = state.model.tracks[(size_t) row];
-        if (e.x < kHeaderWidth) // header click selects (chain panel target)
+        if (e.x < kHeaderWidth) // header: monitor chip, else select
         {
+            if (monitorChipRect(row * kTrackHeight).contains(e.getPosition()))
+            {
+                state.toggleMonitor(t.id); // §4.4: exclusive, local-only
+                repaint();
+                return;
+            }
             if (onTrackSelected) onTrackSelected(t.id);
             return;
         }
@@ -172,6 +188,11 @@ private:
     int64_t xToSample(int x) const
     {
         return std::max<int64_t>(0, (int64_t) ((x - kHeaderWidth) * samplesPerPixel));
+    }
+
+    juce::Rectangle<int> monitorChipRect(int rowY) const
+    {
+        return { kHeaderWidth - 32, rowY + (kTrackHeight - 20) / 2, 22, 20 };
     }
 
     juce::Colour holderColour(const std::string& holder) const

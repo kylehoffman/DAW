@@ -50,6 +50,8 @@ struct TrackNode
     std::vector<RtProcessor*> chain; // insert chain, chain order
     int64_t delayComp = 0;     // PDC: post-chain delay aligning this track
                                // to the session's max chain latency
+    bool monitor = false;      // §4.4 LIVE monitor: live input feeds this
+                               // track's chain; PDC skipped (local-only)
 };
 
 // Lifetime accounting (reclamation tests + leak telemetry). Construction and

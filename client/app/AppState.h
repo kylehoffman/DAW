@@ -68,8 +68,13 @@ public:
         };
         plugins.onProxiesChanged = [this] { recompile(); };
 
+        // §4.4 per-track LIVE monitor (local-only, never synced)
+        compiler.isMonitored = [this](const engine::TrackModel& t) {
+            return t.id == monitoredTrack_;
+        };
+
         deviceManager.initialiseWithDefaultDevices(2, 2); // inputs for recording (P3)
-        monitoring_.store(config.monitorByDefault());     // system setting (§9)
+        if (config.bufferSize() > 0) applyBufferSize(config.bufferSize());
         deviceManager.addAudioCallback(this);
         startTimerHz(30); // poll socket + flush local ops
     }
@@ -324,8 +329,38 @@ public:
     // ---- recording take flow (§4.3): placeholder -> record -> land ----------
 
     bool isRecording() const { return recorder.recording(); }
-    bool monitoring() const { return monitoring_.load(); }
-    void setMonitoring(bool on) { monitoring_.store(on); }
+
+    // ---- §4.4 per-track LIVE monitor (one track at a time, local-only) ------
+
+    const std::string& monitoredTrack() const { return monitoredTrack_; }
+
+    /** Toggle: monitoring the same track again turns it off; a different
+        track moves the monitor there. Recompiles so the RT snapshot routes
+        live input into that track's chain. */
+    void toggleMonitor(const std::string& trackId)
+    {
+        monitoredTrack_ = (monitoredTrack_ == trackId) ? std::string() : trackId;
+        recompile();
+        toast(monitoredTrack_.empty() ? "monitor off"
+                                      : "monitoring through " + monitoredTrack_);
+    }
+
+    // ---- buffer size (system setting, §9) ------------------------------------
+
+    juce::Array<int> availableBufferSizes() const
+    {
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+            return dev->getAvailableBufferSizes();
+        return {};
+    }
+
+    /** Apply live + persist. Returns the size actually granted. */
+    int setBufferSize(int samples)
+    {
+        const int granted = applyBufferSize(samples);
+        if (granted > 0) config.set("bufferSize", granted);
+        return granted;
+    }
 
     /** Punch in on a track at the current transport position. Peers see a
         placeholder clip immediately (assetRef null renders silent). */
@@ -622,17 +657,12 @@ private:
                                           int numSamples,
                                           const juce::AudioIODeviceCallbackContext&) override
     {
+        // §4.4: monitored track hears live input through its chain, inside
+        // the engine's per-track render (one pass, PDC skipped there)
+        engine.setLiveInput(inputs, numInputs);
         engine.render(outputs, numOutputs, numSamples);
+        engine.setLiveInput(nullptr, 0); // pointers die with this callback
         recorder.captureBlock(inputs, numInputs, numSamples); // no-op unless recording
-
-        // LIVE monitoring (§4.4): local-only input passthrough, post-mix
-        if (monitoring_.load(std::memory_order_relaxed) && numInputs > 0)
-            for (int ch = 0; ch < numOutputs; ++ch)
-            {
-                const float* in = inputs[juce::jmin(ch, numInputs - 1)];
-                if (outputs[ch] != nullptr && in != nullptr)
-                    juce::FloatVectorOperations::add(outputs[ch], in, numSamples);
-            }
     }
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
@@ -646,7 +676,17 @@ private:
     std::string gestureTrack_, gestureClip_;
     uint32_t lastLockRenew_ = 0;
     std::map<std::string, crdt::EditRecord> staged_; // offline edits awaiting locks
-    std::atomic<bool> monitoring_ { false };
+    int applyBufferSize(int samples)
+    {
+        auto setup = deviceManager.getAudioDeviceSetup();
+        setup.bufferSize = samples;
+        const auto err = deviceManager.setAudioDeviceSetup(setup, true);
+        if (err.isNotEmpty()) return 0;
+        auto* dev = deviceManager.getCurrentAudioDevice();
+        return dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
+    }
+
+    std::string monitoredTrack_; // §4.4: message thread; compiled into snapshots
     std::string recordingTrack_, recordingClip_;
     std::set<std::string> downloading_; // in-flight asset downloads (message thread)
     std::map<std::string, std::string> editorTrack_; // open editor -> its track

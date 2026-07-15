@@ -172,6 +172,37 @@ static void testDocToAudio()
     exchange.rtStopped();
 }
 
+static void testModelOrderStability()
+{
+    section("3b. toModel ordering is deterministic across reads (track-jump bug)");
+    ProjectDoc d("order");
+    d.initProjectIfEmpty();
+    for (int i = 0; i < 6; ++i)
+        d.addTrack("t" + std::to_string(i), "Track" + std::to_string(i), i + 1);
+    for (int i = 0; i < 4; ++i)
+        d.addClip("t0", "c" + std::to_string(i), "", i * 1000, 500);
+
+    // yrs map iteration order varies per read; without the toModel sort the
+    // UI reshuffles rows on every recompile
+    const auto signature = [](const ProjectModel& m) {
+        std::string s;
+        for (const auto& t : m.tracks)
+        {
+            s += t.id + "(";
+            for (const auto& c : t.clips) s += c.id + ",";
+            s += ");";
+        }
+        return s;
+    };
+    const std::string first = signature(d.toModel());
+    bool stable = true;
+    for (int i = 0; i < 20 && stable; ++i)
+        stable = signature(d.toModel()) == first;
+    check(stable, "20 consecutive toModel() reads agree on track/clip order", first);
+    check(first.rfind("t0(c0,c1,c2,c3,);t1", 0) == 0,
+          "order is (ord,id) for tracks, (start,id) for clips", first);
+}
+
 static void testClipOps()
 {
     section("4. Clip ops: split / join / slip / fades (P2)");
@@ -304,6 +335,7 @@ int main(int argc, char** argv)
     testCppReplicaConvergence();
     testJsInterop(scratch, root);
     testDocToAudio();
+    testModelOrderStability();
     testClipOps();
     testUndoEngine();
 
