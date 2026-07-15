@@ -219,12 +219,16 @@ public:
                                 + "\n\nBacktrace:\n" + juce::SystemStats::getStackBacktrace());
         });
 
+        // connection home lives in system-config.json (serverHost/serverPort/
+        // defaultProject — point these at the always-on VM once it exists);
+        // CLI args still override: daw_client [userId] [host] [port] [projectId]
+        const SystemConfig bootConfig;
         const auto args = juce::JUCEApplication::getCommandLineParameterArray();
         const juce::String userId = args.size() > 0 ? args[0]
             : juce::SystemStats::getLogonName() + "-" + juce::String(juce::Random().nextInt(1000));
-        const juce::String host = args.size() > 1 ? args[1] : "127.0.0.1";
-        const int port = args.size() > 2 ? args[2].getIntValue() : 8765;
-        const juce::String projectId = args.size() > 3 ? args[3] : "default";
+        const juce::String host = args.size() > 1 ? args[1] : bootConfig.serverHost();
+        const int port = args.size() > 2 ? args[2].getIntValue() : bootConfig.serverPort();
+        const juce::String projectId = args.size() > 3 ? args[3] : bootConfig.defaultProject();
 
         window = std::make_unique<MainWindow>("DAW P1 — " + userId,
                                               new MainComponent(userId, host, port, projectId));

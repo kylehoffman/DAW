@@ -24,6 +24,10 @@ public:
         addField(autosaveEdits, "autosave every (edits)", settings.getProperty("autosaveEdits", 20.0));
         addRow(systemHeader, "THIS MACHINE ONLY");
         addField(undoDepth, "undo depth (restart to apply)", state.config.get("undoDepth", 512.0));
+        // sync server home (always-on VM / tailnet address); applied on relaunch
+        addTextField(serverHost, "server host (relaunch to apply)",
+                     state.config.serverHost());
+        addField(serverPort, "server port", (double) state.config.serverPort());
 
         // buffer size: the device's real available sizes, applied LIVE so
         // latency can be auditioned with an instrument plugged in
@@ -61,6 +65,8 @@ public:
         for (auto* f : { &tempo, &trackCap, &autosaveMin, &autosaveEdits }) place(f->row);
         place(systemHeader, 18);
         place(undoDepth.row);
+        place(serverHost.row);
+        place(serverPort.row);
         {
             auto row = r.removeFromTop(24);
             bufferLabel.setBounds(row.removeFromLeft(220));
@@ -89,15 +95,21 @@ private:
 
     void addField(Field& f, const juce::String& name, const juce::var& initial)
     {
+        addTextField(f, name,
+                     juce::String((double) initial, 2).trimCharactersAtEnd("0").trimCharactersAtEnd("."));
+        f.value.setInputRestrictions(10, "0123456789.");
+    }
+
+    void addTextField(Field& f, const juce::String& name, const juce::String& initial)
+    {
         f.label.setText(name, juce::dontSendNotification);
         f.label.setFont(juce::FontOptions(12.0f));
-        f.value.setText(juce::String((double) initial, 2).trimCharactersAtEnd("0").trimCharactersAtEnd("."));
-        f.value.setInputRestrictions(10, "0123456789.");
+        f.value.setText(initial);
         f.row.addAndMakeVisible(f.label);
         f.row.addAndMakeVisible(f.value);
         f.label.setBounds(0, 0, 220, 24);
-        f.value.setBounds(224, 0, 120, 24);
-        f.row.setSize(350, 24);
+        f.value.setBounds(224, 0, 150, 24);
+        f.row.setSize(380, 24);
         addAndMakeVisible(f.row);
     }
 
@@ -132,13 +144,15 @@ private:
         state.session.flushLocal();
         // system scope: local JSON (buffer size already applied+saved live)
         state.config.set("undoDepth", undoDepth.value.getText().getDoubleValue());
+        state.config.set("serverHost", serverHost.value.getText().trim());
+        state.config.set("serverPort", serverPort.value.getText().getDoubleValue());
         if (auto* dw = findParentComponentOfClass<juce::DialogWindow>())
             dw->closeButtonPressed();
     }
 
     AppState& state;
     juce::Label projectHeader, systemHeader;
-    Field tempo, trackCap, autosaveMin, autosaveEdits, undoDepth;
+    Field tempo, trackCap, autosaveMin, autosaveEdits, undoDepth, serverHost, serverPort;
     juce::Label bufferLabel, latencyReadout;
     juce::ComboBox bufferCombo;
     juce::TextButton apply { "Apply" };

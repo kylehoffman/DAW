@@ -37,6 +37,11 @@ public:
     // typed convenience for the settings the app actually uses at P3
     juce::String preferredDevice() const { return get("audioDevice", "").toString(); }
     int bufferSize() const { return (int) get("bufferSize", 0); } // 0 = device default
+
+    // sync server home (always-on VM); CLI args still override
+    juce::String serverHost() const { return get("serverHost", "127.0.0.1").toString(); }
+    int serverPort() const { return (int) get("serverPort", 8765); }
+    juce::String defaultProject() const { return get("defaultProject", "default").toString(); }
     juce::File assetCacheDir() const
     {
         const auto v = get("assetCacheDir", "").toString();
