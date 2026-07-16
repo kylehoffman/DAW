@@ -5,6 +5,7 @@
 
 #include "Snapshot.h"
 #include "SnapshotExchange.h"
+#include <array>
 #include <atomic>
 
 namespace daw::engine
@@ -30,6 +31,8 @@ public:
     {
         // all render-path storage preallocated here (message thread)
         for (auto& s : scratch_) s.assign(kMaxBlock, 0.0f);
+        for (auto& pair : accum_) // U4 bus/return summing buffers (~512 KB)
+            for (auto& ch : pair) ch.assign(kMaxBlock, 0.0f);
         delays_.resize(kMaxPdcTracks);
         for (auto& d : delays_)
         {
@@ -108,19 +111,41 @@ private:
                     float* const* out, int outOffset, int numSamples,
                     bool monitorOnly) noexcept
     {
+        // U4: clear accumulation buffers for bus/return tracks up front —
+        // earlier tracks in the (topological) walk deposit into them
         int trackIndex = 0;
+        for (const auto& track : snap.tracks)
+        {
+            const int ti = trackIndex++;
+            if (track.kind != 0 && ti < kMaxMeterTracks)
+            {
+                juce::FloatVectorOperations::clear(accum_[(size_t) ti][0].data(), numSamples);
+                juce::FloatVectorOperations::clear(accum_[(size_t) ti][1].data(), numSamples);
+            }
+        }
+
+        trackIndex = 0;
         for (const auto& track : snap.tracks)
         {
             const int ti = trackIndex++;
             if (monitorOnly && !track.monitor)
                 continue; // transport stopped: only monitored tracks run
 
-            // 1. mix clips dry (clip gain + fades only) into the track scratch
+            // 1. track input: audio = clip mix; bus/return = what upstream
+            //    tracks deposited into this node's accumulator
             float* s[2] = { scratch_[0].data(), scratch_[1].data() };
-            juce::FloatVectorOperations::clear(s[0], numSamples);
-            juce::FloatVectorOperations::clear(s[1], numSamples);
-            if (!monitorOnly)
-                mixClips(track, pos, s, numSamples);
+            if (track.kind != 0 && ti < kMaxMeterTracks)
+            {
+                juce::FloatVectorOperations::copy(s[0], accum_[(size_t) ti][0].data(), numSamples);
+                juce::FloatVectorOperations::copy(s[1], accum_[(size_t) ti][1].data(), numSamples);
+            }
+            else
+            {
+                juce::FloatVectorOperations::clear(s[0], numSamples);
+                juce::FloatVectorOperations::clear(s[1], numSamples);
+                if (!monitorOnly)
+                    mixClips(track, pos, s, numSamples);
+            }
 
             // 1b. §4.4 LIVE monitor: add the live input so the chain hears
             //     clips + input in ONE pass (how you hear your Archetype tone).
@@ -146,14 +171,51 @@ private:
                            (int) juce::jmin<int64_t>(track.delayComp, kMaxDelay - 1),
                            s, numSamples);
 
-            // 4. equal-power pan + track gain + master into the bus
+            // 3b. pre-fader send taps (post-chain, post-PDC; pre gain/pan)
+            for (const auto& send : track.sends)
+                if (send.preFader && send.returnIndex < kMaxMeterTracks)
+                {
+                    juce::FloatVectorOperations::addWithMultiply(
+                        accum_[(size_t) send.returnIndex][0].data(), s[0], send.level, numSamples);
+                    juce::FloatVectorOperations::addWithMultiply(
+                        accum_[(size_t) send.returnIndex][1].data(), s[1], send.level, numSamples);
+                }
+
+            // 4. equal-power pan + track gain (fader). Master gain is NOT
+            //    part of the fader — it applies once, at the master sum.
+            const bool toMaster = track.outputIndex < 0;
             const float angle = (track.pan + 1.0f) * juce::MathConstants<float>::pi / 4.0f;
-            const float gL = track.gain * std::cos(angle) * juce::MathConstants<float>::sqrt2
-                             * snap.masterGain;
-            const float gR = track.gain * std::sin(angle) * juce::MathConstants<float>::sqrt2
-                             * snap.masterGain;
-            juce::FloatVectorOperations::addWithMultiply(out[0] + outOffset, s[0], gL, numSamples);
-            juce::FloatVectorOperations::addWithMultiply(out[1] + outOffset, s[1], gR, numSamples);
+            const float gL = track.gain * std::cos(angle) * juce::MathConstants<float>::sqrt2;
+            const float gR = track.gain * std::sin(angle) * juce::MathConstants<float>::sqrt2;
+
+            // 4b. post-fader sends tap the faded signal (console-style:
+            //     independent of the master fader)
+            for (const auto& send : track.sends)
+                if (!send.preFader && send.returnIndex < kMaxMeterTracks)
+                {
+                    juce::FloatVectorOperations::addWithMultiply(
+                        accum_[(size_t) send.returnIndex][0].data(), s[0],
+                        send.level * gL, numSamples);
+                    juce::FloatVectorOperations::addWithMultiply(
+                        accum_[(size_t) send.returnIndex][1].data(), s[1],
+                        send.level * gR, numSamples);
+                }
+
+            // 5. route: master out (with master gain), or into the target bus
+            if (toMaster)
+            {
+                juce::FloatVectorOperations::addWithMultiply(
+                    out[0] + outOffset, s[0], gL * snap.masterGain, numSamples);
+                juce::FloatVectorOperations::addWithMultiply(
+                    out[1] + outOffset, s[1], gR * snap.masterGain, numSamples);
+            }
+            else if (track.outputIndex < kMaxMeterTracks)
+            {
+                juce::FloatVectorOperations::addWithMultiply(
+                    accum_[(size_t) track.outputIndex][0].data(), s[0], gL, numSamples);
+                juce::FloatVectorOperations::addWithMultiply(
+                    accum_[(size_t) track.outputIndex][1].data(), s[1], gR, numSamples);
+            }
 
             // U3 metering: post-fader peak-hold (single RT writer; UI consumes)
             if (ti < kMaxMeterTracks)
@@ -241,6 +303,7 @@ private:
     std::atomic<float> trackPeaks_[kMaxMeterTracks] {};
     std::atomic<float> masterPeak_ { 0.0f };
     std::vector<float> scratch_[2];
+    std::array<std::array<std::vector<float>, 2>, kMaxMeterTracks> accum_; // U4
     std::vector<DelayLine> delays_;
     const float* const* liveIn_ = nullptr; // valid within one callback only
     int liveInChannels_ = 0;

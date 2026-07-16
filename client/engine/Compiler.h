@@ -7,6 +7,7 @@
 #include "SnapshotExchange.h"
 #include <algorithm>
 #include <functional>
+#include <map>
 
 namespace daw::engine
 {
@@ -52,13 +53,20 @@ public:
         snap->loopStart = model.loopStart;
         snap->loopEnd = model.loopEnd;
 
-        // tracks ordered by fractional index, id tiebreak (C2)
+        // U4: TOPOLOGICAL track order — audio, then buses, then returns
+        // (ord + id tiebreak within a kind). Senders therefore always render
+        // before their receivers; the engine walks the snapshot linearly.
         std::vector<const TrackModel*> ordered;
         ordered.reserve(model.tracks.size());
         for (const auto& t : model.tracks) ordered.push_back(&t);
         std::sort(ordered.begin(), ordered.end(), [](const TrackModel* a, const TrackModel* b) {
+            if (a->kind != b->kind) return (int) a->kind < (int) b->kind;
             return a->ord != b->ord ? a->ord < b->ord : a->id < b->id;
         });
+
+        // id -> snapshot index (for output/send resolution)
+        std::map<std::string, int> indexOf;
+        for (int i = 0; i < (int) ordered.size(); ++i) indexOf[ordered[(size_t) i]->id] = i;
 
         // U2 mute/solo: any solo implies every non-soloed track is muted.
         // Mute silences the OUTPUT (gain 0) — chains keep running so plugin
@@ -67,13 +75,33 @@ public:
         for (const auto& t : model.tracks) anySolo = anySolo || t.solo;
 
         snap->tracks.reserve(ordered.size());
+        int compileIndex = 0;
         for (const TrackModel* tm : ordered)
         {
+            const int myIndex = compileIndex++;
             const bool silenced = tm->mute || (anySolo && !tm->solo);
             TrackNode node;
             node.gain = silenced ? 0.0f : dbToLinear(tm->gainDb);
             node.pan = juce::jlimit(-1.0f, 1.0f, tm->pan);
             node.monitor = isMonitored && isMonitored(*tm);
+            node.kind = (int) tm->kind;
+
+            // output routing: must point at a LATER bus (topological), else
+            // master — self-loops, unknown ids, and non-bus targets fall back
+            node.outputIndex = -1;
+            if (!tm->output.empty())
+                if (const auto it = indexOf.find(tm->output); it != indexOf.end())
+                    if (it->second > myIndex
+                        && ordered[(size_t) it->second]->kind == TrackKind::Bus)
+                        node.outputIndex = it->second;
+
+            // sends: only valid return targets (later by construction)
+            for (const auto& send : tm->sends)
+                if (const auto it = indexOf.find(send.returnId); it != indexOf.end())
+                    if (ordered[(size_t) it->second]->kind == TrackKind::Return
+                        && it->second > myIndex)
+                        node.sends.push_back({ it->second, dbToLinear(send.levelDb),
+                                               send.preFader });
 
             // §5.3: substitute the rendered stem for clips + chain when the
             // policy says so and the stem audio is actually available; the
@@ -135,11 +163,50 @@ public:
             snap->tracks.push_back(std::move(node));
         }
 
-        // PDC (linear routing): delay every track by (maxLatency - ownLatency)
-        int64_t maxLatency = 0;
-        for (const auto& t : snap->tracks) maxLatency = std::max(maxLatency, t.delayComp);
-        for (auto& t : snap->tracks) t.delayComp = maxLatency - t.delayComp;
-        lastMaxChainLatency_ = maxLatency; // offline render trims this shift
+        // U4 PDC (graph routing), computed bottom-up over the topological
+        // order. At this point each node's delayComp holds its OWN chain
+        // latency. For every summing point (each bus, each return, and the
+        // master), all inputs must arrive equally late:
+        //   totalLat(t)  = inputLat(t) + chainLat(t)
+        //   inputLat(n)  = max over sources s of totalLat(s)
+        //   delayComp(s) = inputLat(target(s)) - totalLat(s)
+        // Send taps are post-delay, so senders into a return are aligned
+        // whenever their main outputs share a summing depth (exact for the
+        // flat and one-bus-deep sessions v1 targets; deeper mixed-depth
+        // sends can misalign by the depth difference — documented in C2).
+        {
+            const int n = (int) snap->tracks.size();
+            std::vector<int64_t> chainLat(n), totalLat(n, 0), inputLat(n, 0);
+            for (int i = 0; i < n; ++i) chainLat[(size_t) i] = snap->tracks[(size_t) i].delayComp;
+
+            // one topological pass: inputs only point forward, so each
+            // node's inputLat is final by the time we reach it
+            for (int i = 0; i < n; ++i)
+            {
+                const auto& t = snap->tracks[(size_t) i];
+                totalLat[(size_t) i] = inputLat[(size_t) i] + chainLat[(size_t) i];
+                const int target = t.outputIndex; // -1 = master handled below
+                if (target >= 0)
+                    inputLat[(size_t) target] = std::max(inputLat[(size_t) target],
+                                                         totalLat[(size_t) i]);
+                for (const auto& s : t.sends)
+                    inputLat[(size_t) s.returnIndex] = std::max(
+                        inputLat[(size_t) s.returnIndex], totalLat[(size_t) i]);
+            }
+            // master input latency = max over everything routed to master
+            int64_t masterIn = 0;
+            for (int i = 0; i < n; ++i)
+                if (snap->tracks[(size_t) i].outputIndex < 0)
+                    masterIn = std::max(masterIn, totalLat[(size_t) i]);
+            // each source delays to its summing point's input latency
+            for (int i = 0; i < n; ++i)
+            {
+                const int target = snap->tracks[(size_t) i].outputIndex;
+                const int64_t targetIn = target >= 0 ? inputLat[(size_t) target] : masterIn;
+                snap->tracks[(size_t) i].delayComp = targetIn - totalLat[(size_t) i];
+            }
+            lastMaxChainLatency_ = masterIn; // offline render trims this shift
+        }
 
         const uint64_t v = snap->version;
         exchange_.publish(snap.release());

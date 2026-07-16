@@ -1,6 +1,17 @@
 # C2 — Op / Wire Schema Contract
 
-**Version:** 1.0.0 (draft, frozen at G0)
+**Version:** 1.1.0
+
+> **1.1.0 (U4):** schema additions (minor per the change policy): track
+> `type` extends to `bus` | `return`; new track-level LWW fields `output`
+> (`""`/absent = master, else a bus track id) and `sends`
+> (Y.Map: returnId → { level: dB, pre: bool }). Ordering stays fractional-
+> index. Invalid routing (self-loops, unknown or backward targets) is
+> resolved client-side at compile time by falling back to master — the doc
+> may briefly hold routing that a compiler refuses, which is convergent and
+> harmless. Send alignment under PDC is exact when senders' main outputs
+> share a summing depth; mixed-depth sends may misalign by the depth
+> difference (v1 limitation, revisit with per-edge send delays).
 **Boundary:** client ↔ sync server (CRDT ops, presence, locks). PLAN.md
 §2.2–§2.3, §3. **Companion:** [C1](C1-engine-snapshot.md) (what the synced
 model compiles into), [C3](C3-asset-api.md) (assets referenced by ops).

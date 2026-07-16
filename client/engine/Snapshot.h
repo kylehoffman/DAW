@@ -42,16 +42,29 @@ struct RtProcessor
     virtual void process(float* const* channels, int numChannels, int numSamples) = 0;
 };
 
+/** U4: compiled send tap. Indices refer to snapshot track order, which the
+    compiler guarantees is topological (senders before receivers). */
+struct SendTap
+{
+    int returnIndex = -1;  // snapshot index of the receiving return track
+    float level = 1.0f;    // linear
+    bool preFader = false; // pre = post-chain, pre-gain/pan tap
+};
+
 struct TrackNode
 {
     float gain = 1.0f;         // linear
     float pan = 0.0f;          // -1..+1, equal-power
     std::vector<ClipInstance> clips; // sorted by startSample at compile time
     std::vector<RtProcessor*> chain; // insert chain, chain order
-    int64_t delayComp = 0;     // PDC: post-chain delay aligning this track
-                               // to the session's max chain latency
+    int64_t delayComp = 0;     // PDC: post-chain delay aligning this track's
+                               // output with its summing point's other inputs
     bool monitor = false;      // §4.4 LIVE monitor: live input feeds this
                                // track's chain; PDC skipped (local-only)
+    // U4 routing graph (compiled to indices; topological by construction)
+    int kind = 0;              // 0 = audio, 1 = bus, 2 = return
+    int outputIndex = -1;      // -1 = master, else snapshot index of a bus
+    std::vector<SendTap> sends;
 };
 
 // Lifetime accounting (reclamation tests + leak telemetry). Construction and

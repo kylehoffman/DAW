@@ -19,7 +19,7 @@ class MixerPanel : public juce::Component,
 {
 public:
     static constexpr int kStripW = 84;
-    static constexpr int kPanelH = 210;
+    static constexpr int kPanelH = 250;
 
     std::function<void(const std::string&)> onTrackSelected;
 
@@ -27,6 +27,34 @@ public:
     {
         startTimerHz(30);
         meterLevels.resize(engine::Engine::kMaxMeterTracks + 1, 0.0f);
+
+        addBusBtn.onClick = [this] {
+            state.addBusTrack("Bus " + juce::String(countKind(engine::TrackKind::Bus) + 1), "bus");
+        };
+        addRetBtn.onClick = [this] {
+            state.addBusTrack("Return " + juce::String(countKind(engine::TrackKind::Return) + 1),
+                              "return");
+        };
+        for (auto* b : { &addBusBtn, &addRetBtn })
+        {
+            b->setWantsKeyboardFocus(false);
+            addAndMakeVisible(b);
+        }
+    }
+
+    void resized() override
+    {
+        // the add buttons live at the bottom of the pinned master strip
+        const int x = getWidth() - kStripW;
+        addBusBtn.setBounds(x + 6, kPanelH - 46, kStripW - 12, 18);
+        addRetBtn.setBounds(x + 6, kPanelH - 24, kStripW - 12, 18);
+    }
+
+    int countKind(engine::TrackKind k) const
+    {
+        int n = 0;
+        for (const auto& t : state.model.tracks) n += t.kind == k ? 1 : 0;
+        return n;
     }
 
     void paint(juce::Graphics& g) override
@@ -68,6 +96,36 @@ public:
         if (muteRect(x).contains(e.getPosition())) { state.setTrackMute(t.id, !t.mute); return; }
         if (soloRect(x).contains(e.getPosition())) { state.setTrackSolo(t.id, !t.solo); return; }
         if (chainRect(x).contains(e.getPosition())) return; // selection opens ChainPanel
+
+        // U4: output routing popup (Master + every bus except self)
+        if (t.kind != engine::TrackKind::Return && outRect(x).contains(e.getPosition()))
+        {
+            juce::PopupMenu menu;
+            menu.addItem("Master", [this, tid = t.id] { state.setTrackOutput(tid, ""); });
+            for (const auto& b : state.model.tracks)
+                if (b.kind == engine::TrackKind::Bus && b.id != t.id)
+                    menu.addItem(juce::String(b.name.empty() ? b.id : b.name),
+                                 [this, tid = t.id, bid = b.id] { state.setTrackOutput(tid, bid); });
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
+            return;
+        }
+
+        // U4: send-level bars (drag horizontally)
+        if (t.kind == engine::TrackKind::Audio)
+        {
+            const auto returns = returnTracks();
+            for (int i = 0; i < (int) returns.size() && i < 2; ++i)
+                if (sendRect(x, i).contains(e.getPosition()))
+                {
+                    gesture = Gesture::Send;
+                    gestureTrack = t.id;
+                    gestureX = x;
+                    gestureSendReturn = returns[(size_t) i]->id;
+                    gestureSendRow = i;
+                    state.beginMixGesture();
+                    return;
+                }
+        }
         if (panRect(x).contains(e.getPosition()) || faderRect(x).contains(e.getPosition()))
         {
             gesture = panRect(x).contains(e.getPosition()) ? Gesture::Pan : Gesture::Fader;
@@ -111,28 +169,58 @@ public:
                 state.setMasterGain(juce::jmap(norm, 0.0, 1.0, -60.0, 6.0));
                 return;
             }
+            case Gesture::Send:
+            {
+                const auto r = sendRect(gestureX, gestureSendRow);
+                const double norm = juce::jlimit(0.0, 1.0,
+                    (e.x - r.getX()) / (double) r.getWidth());
+                state.setSendLevel(gestureTrack, gestureSendReturn,
+                                   juce::jmap(norm, 0.0, 1.0, -60.0, 6.0));
+                return;
+            }
             default: return;
         }
     }
 
     void mouseUp(const juce::MouseEvent&) override
     {
-        if (gesture == Gesture::Fader || gesture == Gesture::Pan)
+        if (gesture == Gesture::Fader || gesture == Gesture::Pan || gesture == Gesture::Send)
             state.endMixGesture();
         gesture = Gesture::None;
     }
 
 private:
-    enum class Gesture { None, Fader, Pan, MasterFader };
+    enum class Gesture { None, Fader, Pan, MasterFader, Send };
 
     // strip-relative geometry (x = strip left edge)
     juce::Rectangle<int> nameRect(int x) const { return { x + 4, 4, kStripW - 8, 16 }; }
-    juce::Rectangle<int> chainRect(int x) const { return { x + 4, 22, kStripW - 8, 16 }; }
-    juce::Rectangle<int> panRect(int x) const { return { x + 8, 42, kStripW - 16, 10 }; }
-    juce::Rectangle<int> faderRect(int x) const { return { x + 10, 58, 22, kPanelH - 88 }; }
-    juce::Rectangle<int> meterRect(int x) const { return { x + 40, 58, 10, kPanelH - 88 }; }
-    juce::Rectangle<int> muteRect(int x) const { return { x + 8, kPanelH - 24, 26, 17 }; }
-    juce::Rectangle<int> soloRect(int x) const { return { x + 40, kPanelH - 24, 26, 17 }; }
+    juce::Rectangle<int> chainRect(int x) const { return { x + 4, 21, kStripW - 8, 13 }; }
+    juce::Rectangle<int> outRect(int x) const { return { x + 4, 35, kStripW - 8, 13 }; }
+    juce::Rectangle<int> panRect(int x) const { return { x + 8, 51, kStripW - 16, 10 }; }
+    juce::Rectangle<int> faderRect(int x) const { return { x + 10, 66, 22, kPanelH - 128 }; }
+    juce::Rectangle<int> meterRect(int x) const { return { x + 40, 66, 10, kPanelH - 128 }; }
+    juce::Rectangle<int> sendRect(int x, int i) const // up to 2 return sends shown
+    {
+        return { x + 4, kPanelH - 54 + i * 14, kStripW - 8, 12 };
+    }
+    juce::Rectangle<int> muteRect(int x) const { return { x + 8, kPanelH - 22, 26, 16 }; }
+    juce::Rectangle<int> soloRect(int x) const { return { x + 40, kPanelH - 22, 26, 16 }; }
+
+    /** Return tracks in model order (send slots map onto these). */
+    std::vector<const engine::TrackModel*> returnTracks() const
+    {
+        std::vector<const engine::TrackModel*> v;
+        for (const auto& t : state.model.tracks)
+            if (t.kind == engine::TrackKind::Return) v.push_back(&t);
+        return v;
+    }
+
+    const engine::TrackModel* findTrack(const std::string& id) const
+    {
+        for (const auto& t : state.model.tracks)
+            if (t.id == id) return &t;
+        return nullptr;
+    }
 
     juce::Colour trackColour(const engine::TrackModel& t) const
     {
@@ -161,6 +249,46 @@ private:
                                    : juce::String((int) t.chain.size()) + " fx"
                                          + (!t.freeze.stemRef.empty() ? " ❄" : ""),
                    chainRect(x), juce::Justification::centred);
+
+        // U4 output routing (returns always feed master; buses may nest)
+        if (t.kind != engine::TrackKind::Return)
+        {
+            const auto* target = t.output.empty() ? nullptr : findTrack(t.output);
+            g.setColour(juce::Colour(0xff8fb4d0).withAlpha(0.8f));
+            g.setFont(juce::FontOptions(9.0f));
+            g.drawText("→ " + (target != nullptr
+                                   ? juce::String(target->name.empty() ? target->id : target->name)
+                                   : juce::String("Master")),
+                       outRect(x), juce::Justification::centred);
+        }
+
+        // U4 sends: one mini level bar per return (first two returns)
+        if (t.kind == engine::TrackKind::Audio)
+        {
+            const auto returns = returnTracks();
+            for (int i = 0; i < (int) returns.size() && i < 2; ++i)
+            {
+                const auto r = sendRect(x, i);
+                const engine::SendModel* send = nullptr;
+                for (const auto& s : t.sends)
+                    if (s.returnId == returns[(size_t) i]->id) send = &s;
+                g.setColour(juce::Colour(0xff10131a));
+                g.fillRoundedRectangle(r.toFloat(), 2.0f);
+                if (send != nullptr)
+                {
+                    const float norm = juce::jmap(juce::jlimit(-60.0f, 6.0f, send->levelDb),
+                                                  -60.0f, 6.0f, 0.0f, 1.0f);
+                    g.setColour(trackColour(*returns[(size_t) i]).withAlpha(0.8f));
+                    g.fillRoundedRectangle(r.toFloat().withWidth(
+                        std::max(2.0f, norm * r.getWidth())), 2.0f);
+                }
+                g.setColour(juce::Colours::white.withAlpha(0.5f));
+                g.setFont(juce::FontOptions(8.0f));
+                g.drawText(juce::String(returns[(size_t) i]->name.empty()
+                               ? returns[(size_t) i]->id : returns[(size_t) i]->name).substring(0, 8),
+                           r, juce::Justification::centredLeft);
+            }
+        }
 
         // pan
         const auto pr = panRect(x);
@@ -251,9 +379,10 @@ private:
     AppState& state;
     std::vector<float> meterLevels; // [tracks..., master]
     Gesture gesture = Gesture::None;
-    std::string gestureTrack;
-    int gestureX = 0;
+    std::string gestureTrack, gestureSendReturn;
+    int gestureX = 0, gestureSendRow = 0;
     double gestureGain = 0.0, gesturePan = 0.0;
+    juce::TextButton addBusBtn { "+ Bus" }, addRetBtn { "+ Return" };
 };
 
 } // namespace daw::app

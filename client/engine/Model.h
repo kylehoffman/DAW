@@ -49,6 +49,17 @@ struct FreezeModel
     bool manual = false;      // user froze for CPU relief: everyone substitutes
 };
 
+/** U4 routing: a track sends its post-fader output to one target and may
+    additionally tap sends to return tracks. */
+enum class TrackKind { Audio, Bus, Return };
+
+struct SendModel
+{
+    std::string returnId;  // target return track
+    float levelDb = 0.0f;
+    bool preFader = false; // pre = post-chain, pre-gain/pan tap
+};
+
 struct TrackModel
 {
     std::string id;
@@ -59,6 +70,9 @@ struct TrackModel
     float pan = 0.0f;
     bool mute = false;      // shared mixer state (U2)
     bool solo = false;
+    TrackKind kind = TrackKind::Audio;   // U4
+    std::string output;                  // "" = master, else a bus track id
+    std::vector<SendModel> sends;        // taps to return tracks
     std::vector<ClipModel> clips;
     std::vector<PluginSlotModel> chain; // insert chain, ordered by ord
     FreezeModel freeze;

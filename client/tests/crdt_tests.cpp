@@ -390,6 +390,75 @@ static void testTrackFieldsU2()
     check(a.canonicalJson() == b.canonicalJson(), "replicas converged after U2 field undos");
 }
 
+static void testRoutingOpsU4()
+{
+    section("8. U4 routing ops: kind/output/sends sync + undo");
+    ProjectDoc a("alice"), b("bob");
+    makeFixture(a);
+    a.addTrack("bus1", "Drum Bus", 10, "bus");
+    a.addTrack("ret1", "Verb", 20, "return");
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+
+    UndoEngine undo(a);
+    undo.record(a.setTrackOutput("t1", "bus1"));
+    undo.record(a.setSend("t1", "ret1", -12.0, false));
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+
+    const auto mb = b.toModel();
+    const TrackModel* t1 = nullptr;
+    const TrackModel* bus = nullptr;
+    const TrackModel* ret = nullptr;
+    for (const auto& t : mb.tracks)
+    {
+        if (t.id == "t1") t1 = &t;
+        if (t.id == "bus1") bus = &t;
+        if (t.id == "ret1") ret = &t;
+    }
+    check(bus && bus->kind == TrackKind::Bus && ret && ret->kind == TrackKind::Return,
+          "peer sees bus/return kinds");
+    check(t1 && t1->output == "bus1", "peer sees output routing");
+    check(t1 && t1->sends.size() == 1 && t1->sends[0].returnId == "ret1"
+              && std::abs(t1->sends[0].levelDb + 12.0f) < 1e-5f && !t1->sends[0].preFader,
+          "peer sees the send (level + post-fader)");
+
+    // send level update + undo restores previous level
+    undo.record(a.setSend("t1", "ret1", -3.0, true));
+    undo.undo();
+    auto ma = a.toModel();
+    for (const auto& t : ma.tracks)
+        if (t.id == "t1")
+            check(t.sends.size() == 1 && std::abs(t.sends[0].levelDb + 12.0f) < 1e-5f
+                      && !t.sends[0].preFader,
+                  "undo restores prior send level + tap point");
+
+    // undo the original send creation -> level nulled -> send disappears
+    undo.undo();
+    ma = a.toModel();
+    for (const auto& t : ma.tracks)
+        if (t.id == "t1")
+            check(t.sends.empty(), "undo of send creation removes it from the model");
+    undo.undo(); // output routing
+    ma = a.toModel();
+    for (const auto& t : ma.tracks)
+        if (t.id == "t1")
+            check(t.output.empty(), "undo restores routing to master");
+
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    a.doc().applyUpdate(b.doc().diffSince(a.doc().stateVector()));
+    check(a.canonicalJson() == b.canonicalJson(), "replicas converged after routing undos");
+
+    // track delete + undo preserves routing fields (restoreTrackVar)
+    undo.record(a.setTrackOutput("t1", "bus1"));
+    undo.record(a.setSend("t1", "ret1", -6.0, true));
+    undo.record(a.removeTrack("t1"));
+    undo.undo();
+    ma = a.toModel();
+    for (const auto& t : ma.tracks)
+        if (t.id == "t1")
+            check(t.output == "bus1" && t.sends.size() == 1 && t.sends[0].preFader,
+                  "track-delete undo restores output + sends");
+}
+
 int main(int argc, char** argv)
 {
     std::printf("P1 CRDT state-layer tests (yrs %s)\n", "v0.26.0");
@@ -410,6 +479,7 @@ int main(int argc, char** argv)
     testUndoEngine();
     testTrackDeleteUndo();
     testTrackFieldsU2();
+    testRoutingOpsU4();
 
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

@@ -76,6 +76,8 @@ test(`fuzz: ${CLIENTS} replicas, ${ROUNDS} random ops + partitions converge (see
 
   const trackIds: string[] = []
   const clipIds: string[] = [] // "trackId/clipId"
+  const busIds: string[] = []
+  const returnIds: string[] = [] // U4 routing targets
   let idCounter = 0
 
   const ops: ((peer: Peer) => void)[] = [
@@ -142,6 +144,41 @@ test(`fuzz: ${CLIENTS} replicas, ${ROUNDS} random ops + partitions converge (see
           .get(trackId)?.get('mixer')
         mixer?.set('gain', Math.round(rand() * -120) / 10)
         mixer?.set('pan', Math.round((rand() * 2 - 1) * 100) / 100)
+      })
+    },
+    // U4 routing ops
+    function addBusOrReturn(peer) {
+      const kind = rand() < 0.5 ? 'bus' : 'return'
+      const id = `${kind[0]}${idCounter++}`
+      peer.client.transact(() => {
+        const t = new Y.Map()
+        t.set('id', id); t.set('name', id); t.set('type', kind); t.set('ord', rand() * 100)
+        t.set('clips', new Y.Map()); t.set('chain', new Y.Map()); t.set('sends', new Y.Map())
+        const m = new Y.Map(); m.set('gain', 0); m.set('pan', 0); t.set('mixer', m)
+        ;(peer.client.doc.getMap('project').get('tracks') as Y.Map<unknown>).set(id, t)
+      })
+      if (kind === 'bus') busIds.push(id)
+      else returnIds.push(id)
+    },
+    function setOutput(peer) {
+      if (trackIds.length === 0 || busIds.length === 0) return
+      const trackId = pick(trackIds)
+      peer.client.transact(() => {
+        ;(peer.client.doc.getMap('project').get('tracks') as Y.Map<any>)
+          .get(trackId)?.set('output', rand() < 0.3 ? null : pick(busIds))
+      })
+    },
+    function setSend(peer) {
+      if (trackIds.length === 0 || returnIds.length === 0) return
+      const trackId = pick(trackIds)
+      peer.client.transact(() => {
+        const track = (peer.client.doc.getMap('project').get('tracks') as Y.Map<any>).get(trackId)
+        if (!track) return
+        if (!track.get('sends')) track.set('sends', new Y.Map())
+        const send = new Y.Map()
+        send.set('level', Math.round(rand() * -240) / 10)
+        send.set('pre', rand() < 0.5)
+        track.get('sends').set(pick(returnIds), send)
       })
     },
   ]

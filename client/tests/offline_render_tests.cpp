@@ -37,6 +37,15 @@ static ProjectModel makeArrangement()
     t2.clips.push_back(c2);
     m.tracks.push_back(t1);
     m.tracks.push_back(t2);
+
+    // U4: route t2 through a bus and send t1 to a return — the bit-identical
+    // and determinism proofs below now cover the routing graph too
+    m.tracks[1].output = "bus1";
+    m.tracks[0].sends.push_back({ "ret1", -6.0f, false });
+    TrackModel bus; bus.id = "bus1"; bus.ord = 5; bus.kind = TrackKind::Bus; bus.gainDb = -2.0f;
+    TrackModel ret; ret.id = "ret1"; ret.ord = 6; ret.kind = TrackKind::Return; ret.pan = -0.4f;
+    m.tracks.push_back(bus);
+    m.tracks.push_back(ret);
     return m;
 }
 

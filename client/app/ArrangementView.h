@@ -483,7 +483,8 @@ private:
             { "R", state.isArmed(t.id), juce::Colour(0xffd04a2b) },
             { "I", state.monitoredTrack() == t.id, juce::Colour(0xffd08a2b) },
         };
-        for (int i = 0; i < 4; ++i)
+        const int chipCount = t.kind == engine::TrackKind::Audio ? 4 : 2; // bus/return: M S only
+        for (int i = 0; i < chipCount; ++i)
         {
             const auto r = buttonRect(y, i);
             g.setColour(chips[i].on ? chips[i].onColour : juce::Colour(0xff454d57));
@@ -653,7 +654,8 @@ private:
             [&] { state.toggleArm(t.id); },
             [&] { state.toggleMonitor(t.id); },
         };
-        for (int i = 0; i < 4; ++i)
+        const int chipCount = t.kind == engine::TrackKind::Audio ? 4 : 2;
+        for (int i = 0; i < chipCount; ++i)
             if (buttonRect(rowY, i).contains(e.getPosition()))
             {
                 chipActions[(size_t) i]();

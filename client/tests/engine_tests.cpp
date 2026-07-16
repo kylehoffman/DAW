@@ -452,6 +452,177 @@ static void testMetering()
     check(rig.engine.consumeTrackPeak(0) == 0.0f, "stopped transport meters at zero");
 }
 
+static void testRoutingGraph()
+{
+    section("9. U4 routing graph: buses, sends, graph PDC");
+
+    struct HalfGainProc : RtProcessor
+    {
+        void process(float* const* ch, int n, int ns) noexcept override
+        {
+            for (int c = 0; c < n; ++c)
+                juce::FloatVectorOperations::multiply(ch[c], 0.5f, ns);
+        }
+    };
+    struct DelayProc : RtProcessor // pure latency of `lat` samples
+    {
+        explicit DelayProc(int lat) : lat_(lat), buf_(2, lat + 4096) { buf_.clear(); }
+        void process(float* const* ch, int n, int ns) noexcept override
+        {
+            for (int c = 0; c < juce::jmin(n, 2); ++c)
+                for (int i = 0; i < ns; ++i)
+                {
+                    buf_.setSample(c, (int) ((w_ + i) % buf_.getNumSamples()), ch[c][i]);
+                    const int r = (int) ((w_ + i - lat_ + buf_.getNumSamples()) % buf_.getNumSamples());
+                    ch[c][i] = buf_.getSample(c, r);
+                }
+            w_ = (w_ + ns) % buf_.getNumSamples();
+        }
+        int lat_;
+        juce::AudioBuffer<float> buf_;
+        int w_ = 0;
+    };
+
+    // -- 1. audio -> bus with a half-gain chain -> master ----------------------
+    {
+        RenderRig rig(256);
+        rig.cache.put("assetA", constantBuffer(1, 48000, 0.5f));
+        HalfGainProc busFx;
+
+        ProjectModel m;
+        TrackModel t; t.id = "t1"; t.ord = 1; t.output = "bus1";
+        ClipModel c; c.id = "c1"; c.assetRef = "assetA"; c.start = 0; c.length = 48000;
+        t.clips.push_back(c);
+        TrackModel bus; bus.id = "bus1"; bus.ord = 1; bus.kind = TrackKind::Bus;
+        PluginSlotModel slot; slot.id = "busfx"; slot.ord = 1;
+        bus.chain.push_back(slot);
+        m.tracks.push_back(bus); // deliberately BEFORE t1: topo sort must fix
+        m.tracks.push_back(t);
+
+        rig.compiler.resolveProcessor = [&](const std::string& id) -> RtProcessor* {
+            return id == "busfx" ? &busFx : nullptr;
+        };
+        rig.compiler.compileAndPublish(m);
+        rig.engine.transport().playing = true;
+        rig.engine.transport().seek(0);
+        rig.render(256);
+        check(std::abs(rig.left[0] - 0.25f) < 1e-5f,
+              "audio -> bus chain -> master (0.5 clip x 0.5 bus fx)",
+              "L=" + std::to_string(rig.left[0]));
+
+        // bus fader halves again
+        m.tracks[0].gainDb = -6.0206f; // ~x0.5
+        rig.compiler.compileAndPublish(m);
+        rig.engine.transport().seek(0);
+        rig.render(256);
+        check(std::abs(rig.left[0] - 0.125f) < 1e-3f, "bus fader applies to the summed group");
+        rig.exchange.rtStopped();
+    }
+
+    // -- 2. post- vs pre-fader sends -------------------------------------------
+    {
+        RenderRig rig(256);
+        rig.cache.put("assetA", constantBuffer(1, 48000, 0.5f));
+
+        ProjectModel m;
+        TrackModel t; t.id = "t1"; t.ord = 1;
+        ClipModel c; c.id = "c1"; c.assetRef = "assetA"; c.start = 0; c.length = 48000;
+        t.clips.push_back(c);
+        t.gainDb = -6.0206f; // fader x0.5
+        t.sends.push_back({ "ret1", 0.0f, false }); // post-fader, unity level
+        TrackModel ret; ret.id = "ret1"; ret.ord = 1; ret.kind = TrackKind::Return;
+        m.tracks.push_back(t);
+        m.tracks.push_back(ret);
+
+        rig.compiler.compileAndPublish(m);
+        rig.engine.transport().playing = true;
+        rig.engine.transport().seek(0);
+        rig.render(256);
+        // dry 0.25 + post-fader send 0.25 (echoed dry through empty return)
+        check(std::abs(rig.left[0] - 0.5f) < 1e-3f,
+              "post-fader send doubles through an empty return",
+              "L=" + std::to_string(rig.left[0]));
+
+        m.tracks[0].sends[0].preFader = true;
+        rig.compiler.compileAndPublish(m);
+        rig.engine.transport().seek(0);
+        rig.render(256);
+        // dry 0.25 + PRE-fader send 0.5 (ignores the -6 dB fader)
+        check(std::abs(rig.left[0] - 0.75f) < 1e-3f,
+              "pre-fader send ignores the track fader",
+              "L=" + std::to_string(rig.left[0]));
+        rig.exchange.rtStopped();
+    }
+
+    // -- 3. graph PDC: parallel paths through a latent bus stay aligned --------
+    {
+        RenderRig rig(512);
+        auto impulse = std::make_shared<juce::AudioBuffer<float>>(1, 4096);
+        impulse->clear();
+        impulse->setSample(0, 100, 1.0f);
+        rig.cache.put("imp", std::move(impulse));
+        DelayProc latent(64);
+
+        ProjectModel m;
+        TrackModel a; a.id = "a"; a.ord = 1; a.output = "bus1"; // through latent bus
+        ClipModel ca; ca.id = "ca"; ca.assetRef = "imp"; ca.start = 0; ca.length = 4096;
+        a.clips.push_back(ca);
+        TrackModel b; b.id = "b"; b.ord = 2; // direct to master
+        ClipModel cb = ca; cb.id = "cb";
+        b.clips.push_back(cb);
+        TrackModel bus; bus.id = "bus1"; bus.ord = 1; bus.kind = TrackKind::Bus;
+        PluginSlotModel slot; slot.id = "lat"; slot.ord = 1;
+        bus.chain.push_back(slot);
+        m.tracks.push_back(a);
+        m.tracks.push_back(b);
+        m.tracks.push_back(bus);
+
+        rig.compiler.resolveProcessor = [&](const std::string& id) -> RtProcessor* {
+            return id == "lat" ? &latent : nullptr;
+        };
+        rig.compiler.resolveLatency = [&](const std::string& id) {
+            return id == "lat" ? 64 : 0;
+        };
+        rig.compiler.compileAndPublish(m);
+        check(rig.compiler.lastMaxChainLatency() == 64, "graph PDC reports the deep path");
+
+        rig.engine.transport().playing = true;
+        rig.engine.transport().seek(0);
+        rig.render(512);
+        // both impulses should land at 100 + 64 (uniform shift), summed to 2x
+        int peak = 0;
+        for (int i = 1; i < 512; ++i)
+            if (std::abs(rig.left[i]) > std::abs(rig.left[peak])) peak = i;
+        check(peak == 164, "direct track delayed to align with the latent bus path",
+              "peak@" + std::to_string(peak));
+        check(std::abs(rig.left[164] - 2.0f) < 1e-3f,
+              "aligned impulses sum coherently (no comb, no smear)",
+              "amp=" + std::to_string(rig.left[164]));
+        rig.exchange.rtStopped();
+    }
+
+    // -- 4. defensive routing: self/unknown/backward targets fall back to master
+    {
+        RenderRig rig(256);
+        rig.cache.put("assetA", constantBuffer(1, 48000, 0.5f));
+        ProjectModel m;
+        TrackModel t; t.id = "t1"; t.ord = 1; t.output = "nonexistent";
+        ClipModel c; c.id = "c1"; c.assetRef = "assetA"; c.start = 0; c.length = 48000;
+        t.clips.push_back(c);
+        TrackModel bus; bus.id = "bus1"; bus.ord = 1; bus.kind = TrackKind::Bus;
+        bus.output = "bus1"; // self-loop
+        m.tracks.push_back(t);
+        m.tracks.push_back(bus);
+        rig.compiler.compileAndPublish(m);
+        rig.engine.transport().playing = true;
+        rig.engine.transport().seek(0);
+        rig.render(256);
+        check(std::abs(rig.left[0] - 0.5f) < 1e-5f,
+              "unknown + self-loop targets fall back to master (audible, no cycle)");
+        rig.exchange.rtStopped();
+    }
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -462,6 +633,7 @@ int main()
     testPeakCache();
     testMuteSolo();
     testMetering();
+    testRoutingGraph();
     testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

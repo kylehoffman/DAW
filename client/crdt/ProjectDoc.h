@@ -51,7 +51,9 @@ public:
         });
     }
 
-    void addTrack(const std::string& id, const std::string& name, double ord)
+    /** kind: "audio" (default), "bus", or "return" (U4 routing). */
+    void addTrack(const std::string& id, const std::string& name, double ord,
+                  const std::string& kind = "audio")
     {
         Branch* project = doc_.rootMap("project");
         doc_.transact(origin_, [&](YTransaction* txn) {
@@ -60,16 +62,62 @@ public:
             const char* mixerKeys[] = { "gain", "pan" };
             YInput mixerVals[] = { yinput_float(0.0), yinput_float(0.0) };
 
-            const char* trackKeys[] = { "id", "name", "type", "ord", "clips", "chain", "mixer" };
+            const char* trackKeys[] = { "id", "name", "type", "ord", "clips", "chain",
+                                        "mixer", "sends" };
             YInput trackVals[] = {
                 yinput_string(id.c_str()), yinput_string(name.c_str()),
-                yinput_string("audio"), yinput_float(ord),
+                yinput_string(kind.c_str()), yinput_float(ord),
                 yinput_ymap(nullptr, nullptr, 0), // clips
                 yinput_ymap(nullptr, nullptr, 0), // chain
                 yinput_ymap((char**) mixerKeys, mixerVals, 2),
+                yinput_ymap(nullptr, nullptr, 0), // sends: returnId -> {level, pre}
             };
-            YInput track = yinput_ymap((char**) trackKeys, trackVals, 7);
+            YInput track = yinput_ymap((char**) trackKeys, trackVals, 8);
             ymap_insert(tracks, txn, id.c_str(), &track);
+        });
+    }
+
+    /** U4 routing: where this track's post-fader output goes ("" = master).
+        Undoable track-scope field. */
+    EditRecord setTrackOutput(const std::string& trackId, const std::string& targetId)
+    {
+        return setTrackField(trackId, "output",
+                             targetId.empty() ? juce::var() : juce::var(juce::String(targetId)));
+    }
+
+    /** U4 sends: set (or update) a tap to a return track. Undoable. */
+    EditRecord setSend(const std::string& trackId, const std::string& returnId,
+                       double levelDb, bool preFader)
+    {
+        EditRecord rec { "send" };
+        const juce::var before = trackVar(trackId).getProperty("sends", juce::var())
+                                     .getProperty(juce::Identifier(returnId), juce::var());
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            Branch* sends = YrsDoc::childMap(track, txn, "sends");
+            if (sends == nullptr) // older tracks predate the sends map
+            {
+                YInput empty = yinput_ymap(nullptr, nullptr, 0);
+                ymap_insert(track, txn, "sends", &empty);
+                sends = YrsDoc::childMap(track, txn, "sends");
+            }
+            const char* keys[] = { "level", "pre" };
+            YInput vals[] = { yinput_float(levelDb), yinput_bool(preFader ? 1 : 0) };
+            YInput send = yinput_ymap((char**) keys, vals, 2);
+            ymap_insert(sends, txn, returnId.c_str(), &send);
+        });
+        // selective inverse: field-style record over the send's two values
+        rec.fields.push_back({ trackId, kSendScopePrefix + returnId, "level",
+                               before.getProperty("level", juce::var()), levelDb });
+        rec.fields.push_back({ trackId, kSendScopePrefix + returnId, "pre",
+                               before.getProperty("pre", juce::var()), preFader });
+        return rec;
+    }
+
+    void removeSend(const std::string& trackId, const std::string& returnId)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            if (Branch* sends = YrsDoc::childMap(track, txn, "sends"))
+                ymap_remove(sends, txn, returnId.c_str());
         });
     }
 
@@ -385,11 +433,26 @@ public:
         const std::string id = t.getProperty("id", "").toString().toStdString();
         if (id.empty()) return;
         addTrack(id, t.getProperty("name", "").toString().toStdString(),
-                 (double) t.getProperty("ord", 0.0));
+                 (double) t.getProperty("ord", 0.0),
+                 t.getProperty("type", "audio").toString().toStdString());
+        if (t.getProperty("output", juce::var()).isString())
+            setTrackOutput(id, t.getProperty("output", "").toString().toStdString());
+        if (t.getProperty("color", juce::var()).isString())
+            setTrackField(id, "color", t.getProperty("color", ""));
+        if (auto* sendsObj = t.getProperty("sends", juce::var()).getDynamicObject())
+            for (const auto& sp : sendsObj->getProperties())
+            {
+                const auto level = sp.value.getProperty("level", juce::var());
+                if (level.isDouble() || level.isInt() || level.isInt64())
+                    setSend(id, sp.name.toString().toStdString(), (double) level,
+                            (bool) sp.value.getProperty("pre", false));
+            }
 
         const juce::var mixer = t.getProperty("mixer", juce::var());
         setMixer(id, (double) mixer.getProperty("gain", 0.0),
                  (double) mixer.getProperty("pan", 0.0));
+        if ((bool) mixer.getProperty("mute", false)) setMuteSolo(id, "mute", true);
+        if ((bool) mixer.getProperty("solo", false)) setMuteSolo(id, "solo", true);
 
         if (auto* clips = t.getProperty("clips", juce::var()).getDynamicObject())
             for (const auto& c : clips->getProperties())
@@ -532,10 +595,26 @@ public:
     /** FieldEdit.clipId sentinel: the edit targets a track-top-level key
         (name/color/ord) rather than the mixer map or a clip. */
     static constexpr const char* kTrackScope = "__track__";
+    /** FieldEdit.clipId prefix: "__send__:<returnId>" targets a send entry. */
+    static inline const std::string kSendScopePrefix = "__send__:";
 
-    /** Track-level, mixer-level, or clip-level raw field write (undo engine). */
+    /** Track-level, mixer-level, send-level, or clip-level raw field write
+        (undo engine). */
     void setFieldRaw(const FieldEdit& f, const juce::var& value)
     {
+        if (f.clipId.rfind(kSendScopePrefix, 0) == 0)
+        {
+            const std::string returnId = f.clipId.substr(kSendScopePrefix.size());
+            withTrack(f.trackId, [&](Branch* track, YTransaction* txn) {
+                Branch* sends = YrsDoc::childMap(track, txn, "sends");
+                if (Branch* send = sends ? YrsDoc::childMap(sends, txn, returnId.c_str()) : nullptr)
+                {
+                    YInput in = varToInput(value);
+                    ymap_insert(send, txn, f.key.c_str(), &in);
+                }
+            });
+            return;
+        }
         if (f.clipId == kTrackScope)
         {
             withTrack(f.trackId, [&](Branch* track, YTransaction* txn) {
@@ -560,6 +639,10 @@ public:
 
     juce::var readField(const FieldEdit& f) const
     {
+        if (f.clipId.rfind(kSendScopePrefix, 0) == 0)
+            return trackVar(f.trackId).getProperty("sends", juce::var())
+                .getProperty(juce::Identifier(f.clipId.substr(kSendScopePrefix.size())), juce::var())
+                .getProperty(f.key.c_str(), juce::var());
         if (f.clipId == kTrackScope)
             return trackVar(f.trackId).getProperty(f.key.c_str(), juce::var());
         return f.clipId.empty()
@@ -598,6 +681,27 @@ public:
                 tm.ord = (double) t.getProperty("ord", 0.0);
                 tm.name = t.getProperty("name", "").toString().toStdString();
                 tm.colorHex = t.getProperty("color", "").toString().toStdString();
+                const auto type = t.getProperty("type", "audio").toString();
+                tm.kind = type == "bus" ? engine::TrackKind::Bus
+                        : type == "return" ? engine::TrackKind::Return
+                                           : engine::TrackKind::Audio;
+                tm.output = t.getProperty("output", "").toString().toStdString();
+                if (auto* sendsObj = t.getProperty("sends", juce::var()).getDynamicObject())
+                    for (const auto& sp : sendsObj->getProperties())
+                    {
+                        const auto lvl = sp.value.getProperty("level", juce::var());
+                        if (!lvl.isDouble() && !lvl.isInt() && !lvl.isInt64())
+                            continue; // nulled level = removed via undo
+                        engine::SendModel send;
+                        send.returnId = sp.name.toString().toStdString();
+                        send.levelDb = (float) (double) sp.value.getProperty("level", 0.0);
+                        send.preFader = (bool) sp.value.getProperty("pre", false);
+                        tm.sends.push_back(std::move(send));
+                    }
+                std::sort(tm.sends.begin(), tm.sends.end(),
+                          [](const engine::SendModel& a, const engine::SendModel& b) {
+                              return a.returnId < b.returnId;
+                          });
                 const juce::var mixer = t.getProperty("mixer", juce::var());
                 tm.gainDb = (float) (double) mixer.getProperty("gain", 0.0);
                 tm.pan = (float) (double) mixer.getProperty("pan", 0.0);

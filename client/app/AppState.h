@@ -507,6 +507,35 @@ public:
     }
     void endMixGesture() { undo.endGesture(); }
 
+    // ---- U4 routing ops --------------------------------------------------------
+
+    void addBusTrack(const juce::String& name, const std::string& kind)
+    {
+        project.initProjectIfEmpty(sampleRate());
+        double maxOrd = 0;
+        for (const auto& t : model.tracks) maxOrd = std::max(maxOrd, t.ord);
+        const std::string id = (kind == "bus" ? "b-" : "r-")
+                               + juce::Uuid().toDashedString().substring(0, 8).toStdString();
+        project.addTrack(id, name.toStdString(), maxOrd + 1, kind);
+        // conventional tinting (Logic: aux yellow-ish); user can recolor
+        project.setTrackField(id, "color", kind == "bus" ? "#d0a02b" : "#46b8b0");
+        localEdited();
+    }
+
+    void setTrackOutput(const std::string& trackId, const std::string& targetId)
+    {
+        undo.record(project.setTrackOutput(trackId, targetId));
+        localEdited();
+    }
+
+    void setSendLevel(const std::string& trackId, const std::string& returnId,
+                      double levelDb, bool preFader = false)
+    {
+        undo.record(project.setSend(trackId, returnId, juce::jlimit(-60.0, 6.0, levelDb),
+                                    preFader));
+        localEdited();
+    }
+
     /** Master fader (project setting — shared, like a console's main fader).
         Not undoable (settings edits aren't in the undo history). */
     void setMasterGain(double gainDb)
@@ -534,8 +563,16 @@ public:
     bool isArmed(const std::string& trackId) const { return armed_.count(trackId) > 0; }
     void toggleArm(const std::string& trackId)
     {
+        if (!isAudioTrack(trackId)) { toast("only audio tracks record"); return; }
         if (!armed_.erase(trackId)) armed_.insert(trackId);
         notify();
+    }
+
+    bool isAudioTrack(const std::string& trackId) const
+    {
+        for (const auto& t : model.tracks)
+            if (t.id == trackId) return t.kind == engine::TrackKind::Audio;
+        return false;
     }
     const std::set<std::string>& armedTracks() const { return armed_; }
 
