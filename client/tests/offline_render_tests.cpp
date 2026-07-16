@@ -192,6 +192,53 @@ int main(int argc, char** argv)
         plugin.shutdown();
     }
 
+    // ---- 4b. U5: MIDI through the real sandbox (SHM MIDI lane) -----------------
+    if (argc > 3)
+    {
+        const juce::File hostBin { juce::String(argv[1]) };
+        const juce::String synthBundle { argv[3] };
+        daw::plugins::PluginProxy synth(hostBin, "VST3", synthBundle);
+        check(synth.launch(48000.0, 2048), "TestSynth sandbox launched");
+
+        ProjectModel pm;
+        pm.sampleRate = 48000.0;
+        TrackModel t; t.id = "inst"; t.ord = 1; t.kind = TrackKind::Instrument;
+        ClipModel mc; mc.id = "mc"; mc.isMidi = true; mc.start = 0; mc.length = 48000;
+        mc.notes.push_back({ "n1", 69, 4800, 24000, 127 }); // A440, max velocity
+        t.clips.push_back(mc);
+        PluginSlotModel slot; slot.id = "synth"; slot.ord = 1;
+        t.chain.push_back(slot);
+        pm.tracks.push_back(t);
+
+        OfflineRenderer midiRenderer(cache);
+        midiRenderer.resolveProcessor = [&](const std::string& id) -> RtProcessor* {
+            return id == "synth" ? &synth : nullptr;
+        };
+        juce::AudioBuffer<float> out1, out2;
+        auto r1 = midiRenderer.renderToBuffer(pm, 0, 48000, out1);
+        check(r1.ok, "MIDI render completes");
+
+        // silence before the note; sine during it (0.25 amp at vel 127)
+        float preNote = 0, inNote = 0;
+        for (int i = 0; i < 4700; ++i) preNote = std::max(preNote, std::abs(out1.getSample(0, i)));
+        for (int i = 4800; i < 28000; ++i) inNote = std::max(inNote, std::abs(out1.getSample(0, i)));
+        check(preNote == 0.0f, "silence before the note");
+        check(std::abs(inNote - 0.25f) < 0.01f,
+              "A440 sine through the SHM MIDI lane at the expected amplitude",
+              "peak=" + std::to_string(inNote));
+        float postNote = 0;
+        for (int i = 29500; i < 48000; ++i) postNote = std::max(postNote, std::abs(out1.getSample(0, i)));
+        check(postNote == 0.0f, "note-off silences (instant-release fixture)");
+
+        // determinism through the sandbox (offline bit-repeatable incl. MIDI)
+        auto r2 = midiRenderer.renderToBuffer(pm, 0, 48000, out2);
+        bool identical = r2.ok;
+        for (int i = 0; identical && i < 48000; ++i)
+            identical = out1.getSample(0, i) == out2.getSample(0, i);
+        check(identical, "MIDI sandbox render is byte-repeatable");
+        synth.shutdown();
+    }
+
     // ---- 5. faster than real time ---------------------------------------------
     std::printf("\n  render speed: %.1fx real time (%.0f ms wall for %.2f s of audio)\n",
                 res.speedFactor, res.wallSeconds * 1000.0,

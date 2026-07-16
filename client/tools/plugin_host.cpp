@@ -91,7 +91,16 @@ static void audioLoop()
 
         juce::AudioBuffer<float> block(buffer.getArrayOfWritePointers(),
                                        (int) shm->numChannels, 0, n);
+        // U5: MIDI lane -> MidiBuffer (written before clientSeq bumped, so
+        // it's consistent under the same handshake)
         midi.clear();
+        const uint32_t numEv = std::min(shm->numMidiEvents, ShmHeader::kMaxMidiEvents);
+        for (uint32_t i = 0; i < numEv; ++i)
+        {
+            const auto& ev = shm->midi[i];
+            midi.addEvent(juce::MidiMessage(ev.status, ev.data1, ev.data2),
+                          juce::jlimit(0, n - 1, (int) ev.sampleOffset));
+        }
         plugin->processBlock(block, midi);
 
         for (uint32_t ch = 0; ch < shm->numChannels; ++ch)

@@ -22,9 +22,17 @@
 namespace daw::plugins
 {
 
+/** U5: one MIDI event in the shm lane (plain POD, cross-process). */
+struct ShmMidiEvent
+{
+    int32_t sampleOffset = 0;
+    uint8_t status = 0, data1 = 0, data2 = 0, pad = 0;
+};
+
 struct ShmHeader
 {
-    static constexpr uint32_t kMagic = 0x44503401; // "DP4" v1
+    static constexpr uint32_t kMagic = 0x44503502; // "DP5" v2 (U5: +MIDI lane)
+    static constexpr uint32_t kMaxMidiEvents = 256;
 
     uint32_t magic = kMagic;
     uint32_t maxBlock = 0;
@@ -36,6 +44,11 @@ struct ShmHeader
     std::atomic<uint32_t> blockSize { 0 };  // samples in the current block
     std::atomic<uint32_t> latencySamples { 0 }; // host reports plugin latency
     std::atomic<uint32_t> hostAlive { 0 };  // host heartbeats this
+
+    // U5 MIDI lane: written by the client BEFORE clientSeq bumps, consumed
+    // by the host within the same handshake (no separate synchronization)
+    uint32_t numMidiEvents = 0;
+    ShmMidiEvent midi[kMaxMidiEvents];
 
     // float data follows; use the helpers for channel pointers
 };

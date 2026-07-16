@@ -156,6 +156,28 @@ private:
             }
             else report.skippedStructural.push_back(it->clipId() + " (id exists)");
         }
+        for (auto it = rec.addedNotes.rbegin(); it != rec.addedNotes.rend(); ++it)
+        {
+            if (const auto h = holderOf(it->clipId); !h.empty())
+                report.lockCollisions.push_back({ it->clipId, h });
+            else if (doc_.noteVar(it->trackId, it->clipId, it->noteId()).isObject())
+            {
+                doc_.removeNoteRaw(it->trackId, it->clipId, it->noteId());
+                ++report.applied;
+            }
+            else report.skippedStructural.push_back(it->noteId() + " (note already gone)");
+        }
+        for (auto it = rec.removedNotes.rbegin(); it != rec.removedNotes.rend(); ++it)
+        {
+            if (const auto h = holderOf(it->clipId); !h.empty())
+                report.lockCollisions.push_back({ it->clipId, h });
+            else if (!doc_.noteVar(it->trackId, it->clipId, it->noteId()).isObject())
+            {
+                doc_.insertNoteVar(it->trackId, it->clipId, it->note);
+                ++report.applied;
+            }
+            else report.skippedStructural.push_back(it->noteId() + " (note id exists)");
+        }
         for (auto it = rec.fields.rbegin(); it != rec.fields.rend(); ++it)
             revertField(*it, /*toBefore=*/true, report);
         for (const auto& t : rec.removedTracks)
@@ -194,6 +216,22 @@ private:
                 ++report.applied;
             }
             else report.skippedStructural.push_back(s.clipId() + " (id exists)");
+        }
+        for (const auto& s : rec.removedNotes) // redo of a note delete
+        {
+            if (doc_.noteVar(s.trackId, s.clipId, s.noteId()).isObject())
+            {
+                doc_.removeNoteRaw(s.trackId, s.clipId, s.noteId());
+                ++report.applied;
+            }
+        }
+        for (const auto& s : rec.addedNotes) // redo of a note add
+        {
+            if (!doc_.noteVar(s.trackId, s.clipId, s.noteId()).isObject())
+            {
+                doc_.insertNoteVar(s.trackId, s.clipId, s.note);
+                ++report.applied;
+            }
         }
         for (const auto& f : rec.fields)
             revertField(f, /*toBefore=*/false, report);

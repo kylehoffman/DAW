@@ -9,6 +9,7 @@
 #include "ChainPanel.h"
 #include "HistoryPanel.h"
 #include "MixerPanel.h"
+#include "PianoRollPanel.h"
 #include "SettingsPanel.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 
@@ -21,7 +22,8 @@ class MainComponent : public juce::Component,
 public:
     MainComponent(const juce::String& userId, const juce::String& host, int port,
                   const juce::String& projectId)
-        : state(userId), arrangement(state), chainPanel(state), mixer(state)
+        : state(userId), arrangement(state), chainPanel(state), mixer(state),
+          pianoRoll(state)
     {
         state.onModelChanged = [this] {
             arrangement.repaint();
@@ -35,6 +37,11 @@ public:
         mixer.onTrackSelected = [this](const std::string& trackId) {
             chainPanel.setSelectedTrack(trackId);
             arrangement.repaint();
+        };
+        arrangement.onOpenMidiClip = [this](const std::string& trackId,
+                                            const std::string& clipId) {
+            pianoRoll.setClip(trackId, clipId);
+            setBottomPanel(&pianoRoll); // shares the dock with the mixer
         };
         state.onToast = [this](const juce::String& msg) {
             toastText = msg;
@@ -50,8 +57,15 @@ public:
             playButton.setButtonText(t.playing.load() ? "Stop" : "Play");
         };
         rewindButton.onClick = [this] { state.engine.transport().seek(0); arrangement.repaint(); };
-        addTrackButton.onClick = [this] {
-            state.addTrack("Track " + juce::String((int) state.model.tracks.size() + 1));
+        addTrackButton.onClick = [this] { // U5: audio or instrument
+            juce::PopupMenu menu;
+            menu.addItem("Audio track", [this] {
+                state.addTrack("Track " + juce::String((int) state.model.tracks.size() + 1));
+            });
+            menu.addItem("Instrument track (MIDI)", [this] {
+                state.addInstrumentTrack("Keys " + juce::String((int) state.model.tracks.size() + 1));
+            });
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addTrackButton));
         };
         recordButton.onClick = [this] {
             if (state.isRecording())
@@ -90,7 +104,8 @@ public:
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
         addAndMakeVisible(chainPanel);
-        addChildComponent(mixer); // hidden until toggled (X or the button)
+        addChildComponent(mixer);     // bottom dock, toggled (X / button)
+        addChildComponent(pianoRoll); // bottom dock, opened from MIDI clips
         status.setJustificationType(juce::Justification::centredRight);
         setSize(1100, 620);
 
@@ -123,15 +138,24 @@ public:
         status.setBounds(bar);
         if (mixer.isVisible())
             mixer.setBounds(r.removeFromBottom(MixerPanel::kPanelH));
+        else if (pianoRoll.isVisible())
+            pianoRoll.setBounds(r.removeFromBottom(PianoRollPanel::kPanelH));
         chainPanel.setBounds(r.removeFromRight(ChainPanel::kWidth));
         arrangement.setBounds(r);
     }
 
+    /** The bottom dock holds one editor at a time (mixer OR piano roll). */
+    void setBottomPanel(juce::Component* panel)
+    {
+        mixer.setVisible(panel == &mixer);
+        pianoRoll.setVisible(panel == &pianoRoll);
+        mixerButton.setToggleState(panel == &mixer, juce::dontSendNotification);
+        resized();
+    }
+
     void setMixerVisible(bool visible)
     {
-        mixer.setVisible(visible);
-        mixerButton.setToggleState(visible, juce::dontSendNotification);
-        resized();
+        setBottomPanel(visible ? &mixer : nullptr);
     }
 
     void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff14171a)); }
@@ -250,6 +274,7 @@ private:
     ArrangementView arrangement;
     ChainPanel chainPanel;
     MixerPanel mixer;
+    PianoRollPanel pianoRoll;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
     juce::TextButton recordButton { "Rec" };
     juce::TextButton saveButton { "Save" }, historyButton { "History" },

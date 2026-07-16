@@ -78,6 +78,7 @@ test(`fuzz: ${CLIENTS} replicas, ${ROUNDS} random ops + partitions converge (see
   const clipIds: string[] = [] // "trackId/clipId"
   const busIds: string[] = []
   const returnIds: string[] = [] // U4 routing targets
+  const midiClips: string[] = [] // U5: "trackId/clipId"
   let idCounter = 0
 
   const ops: ((peer: Peer) => void)[] = [
@@ -166,6 +167,45 @@ test(`fuzz: ${CLIENTS} replicas, ${ROUNDS} random ops + partitions converge (see
       peer.client.transact(() => {
         ;(peer.client.doc.getMap('project').get('tracks') as Y.Map<any>)
           .get(trackId)?.set('output', rand() < 0.3 ? null : pick(busIds))
+      })
+    },
+    // U5 MIDI ops
+    function addMidiClipAndNotes(peer) {
+      if (trackIds.length === 0) return
+      const trackId = pick(trackIds)
+      const clipId = `mc${idCounter++}`
+      peer.client.transact(() => {
+        const track = (peer.client.doc.getMap('project').get('tracks') as Y.Map<any>).get(trackId)
+        if (!track) return
+        const c = new Y.Map()
+        c.set('id', clipId); c.set('assetRef', null)
+        c.set('start', Math.floor(rand() * 1e6)); c.set('offset', 0)
+        c.set('length', 96000); c.set('gain', 0); c.set('fadeIn', 0); c.set('fadeOut', 0)
+        const midi = new Y.Map()
+        for (let i = 0; i < 3; i++) {
+          const n = new Y.Map()
+          const nid = `n${idCounter++}`
+          n.set('id', nid); n.set('pitch', 36 + Math.floor(rand() * 60))
+          n.set('start', Math.floor(rand() * 90000)); n.set('length', 6000)
+          n.set('vel', 1 + Math.floor(rand() * 126))
+          midi.set(nid, n)
+        }
+        c.set('midi', midi)
+        track.get('clips').set(clipId, c)
+      })
+      midiClips.push(`${trackId}/${clipId}`)
+    },
+    function tweakNote(peer) {
+      if (midiClips.length === 0) return
+      const [trackId, clipId] = pick(midiClips).split('/')
+      peer.client.transact(() => {
+        const midi = (peer.client.doc.getMap('project').get('tracks') as Y.Map<any>)
+          .get(trackId)?.get('clips')?.get(clipId)?.get('midi')
+        if (!midi || midi.size === 0) return
+        const keys = [...midi.keys()]
+        const note = midi.get(keys[Math.floor(rand() * keys.length)])
+        note?.set('pitch', 36 + Math.floor(rand() * 60))
+        note?.set('start', Math.floor(rand() * 90000))
       })
     },
     function setSend(peer) {

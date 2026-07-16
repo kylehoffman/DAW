@@ -178,6 +178,26 @@ public:
     uint64_t missedBlocks() const { return missedBlocks_.load(std::memory_order_relaxed); }
 
     /** RT thread. Process in place; bypass (dry) on sandbox timeout. */
+    /** U5 instruments: publish the block's MIDI into the shm lane, then run
+        the normal handshake. Written BEFORE clientSeq bumps, so the host
+        reads a consistent lane with no extra synchronization. */
+    void processMidi(float* const* channels, int numChannels, int numSamples,
+                     const engine::RtMidiEvent* events, int numEvents) override
+    {
+        if (state_ == State::Running && shm_ != nullptr)
+        {
+            const auto n = std::min((uint32_t) std::max(0, numEvents),
+                                    plugins::ShmHeader::kMaxMidiEvents);
+            for (uint32_t i = 0; i < n; ++i)
+                shm_->midi[i] = { events[i].sampleOffset, events[i].status,
+                                  events[i].data1, events[i].data2, 0 };
+            shm_->numMidiEvents = n;
+        }
+        process(channels, numChannels, numSamples);
+        if (state_ == State::Running && shm_ != nullptr)
+            shm_->numMidiEvents = 0; // one-shot: plain process() sends none
+    }
+
     void process(float* const* channels, int numChannels, int numSamples) override
     {
         if (state_ != State::Running || shm_ == nullptr) return; // bypass

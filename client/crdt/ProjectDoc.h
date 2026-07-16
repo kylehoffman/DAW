@@ -13,6 +13,7 @@
 #include "../engine/Model.h"
 #include <juce_core/juce_core.h>
 #include <algorithm>
+#include <deque>
 
 namespace daw::crdt
 {
@@ -214,6 +215,108 @@ public:
             ymap_insert(mixer, txn, "pan", &p);
         });
         return rec;
+    }
+
+    // ---- U5 MIDI clips + notes -----------------------------------------------
+
+    /** A MIDI clip: no asset, notes live in a nested "midi" map. */
+    EditRecord addMidiClip(const std::string& trackId, const std::string& id,
+                           int64_t start, int64_t length)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            Branch* clips = YrsDoc::childMap(track, txn, "clips");
+            const char* keys[] = { "id", "assetRef", "start", "offset", "length",
+                                   "gain", "fadeIn", "fadeOut", "midi" };
+            YInput vals[] = {
+                yinput_string(id.c_str()), yinput_null(),
+                yinput_float((double) start), yinput_float(0),
+                yinput_float((double) length), yinput_float(0), yinput_float(0),
+                yinput_float(0), yinput_ymap(nullptr, nullptr, 0),
+            };
+            YInput clip = yinput_ymap((char**) keys, vals, 9);
+            ymap_insert(clips, txn, id.c_str(), &clip);
+        });
+        EditRecord rec { "add MIDI clip" };
+        rec.added.push_back({ trackId, clipVar(trackId, id) });
+        return rec;
+    }
+
+    EditRecord addNote(const std::string& trackId, const std::string& clipId,
+                       const std::string& noteId, int pitch, int64_t start,
+                       int64_t length, int velocity)
+    {
+        withClipBranch(trackId, clipId, [&](Branch* clip, YTransaction* txn) {
+            Branch* midi = YrsDoc::childMap(clip, txn, "midi");
+            if (midi == nullptr) return;
+            const char* keys[] = { "id", "pitch", "start", "length", "vel" };
+            YInput vals[] = {
+                yinput_string(noteId.c_str()), yinput_float(pitch),
+                yinput_float((double) start), yinput_float((double) length),
+                yinput_float(velocity),
+            };
+            YInput note = yinput_ymap((char**) keys, vals, 5);
+            ymap_insert(midi, txn, noteId.c_str(), &note);
+        });
+        EditRecord rec { "add note" };
+        rec.addedNotes.push_back({ trackId, clipId, noteVar(trackId, clipId, noteId) });
+        return rec;
+    }
+
+    EditRecord removeNote(const std::string& trackId, const std::string& clipId,
+                          const std::string& noteId)
+    {
+        EditRecord rec { "remove note" };
+        const juce::var snapshot = noteVar(trackId, clipId, noteId);
+        if (snapshot.isObject()) rec.removedNotes.push_back({ trackId, clipId, snapshot });
+        removeNoteRaw(trackId, clipId, noteId);
+        return rec;
+    }
+
+    /** Note field LWW (move/resize/velocity). Undoable via note scope. */
+    EditRecord setNoteField(const std::string& trackId, const std::string& clipId,
+                            const std::string& noteId, const char* key, double value)
+    {
+        EditRecord rec { std::string("note ") + key };
+        rec.fields.push_back({ trackId, kNoteScopePrefix + clipId + ":" + noteId, key,
+                               noteVar(trackId, clipId, noteId).getProperty(key, juce::var()),
+                               juce::var(value) });
+        withClipBranch(trackId, clipId, [&](Branch* clip, YTransaction* txn) {
+            Branch* midi = YrsDoc::childMap(clip, txn, "midi");
+            if (Branch* note = midi ? YrsDoc::childMap(midi, txn, noteId.c_str()) : nullptr)
+            {
+                YInput in = yinput_float(value);
+                ymap_insert(note, txn, key, &in);
+            }
+        });
+        return rec;
+    }
+
+    juce::var noteVar(const std::string& trackId, const std::string& clipId,
+                      const std::string& noteId) const
+    {
+        return clipVar(trackId, clipId).getProperty("midi", juce::var())
+            .getProperty(juce::Identifier(noteId), juce::var());
+    }
+
+    void insertNoteVar(const std::string& trackId, const std::string& clipId,
+                       const juce::var& note)
+    {
+        const std::string id = note.getProperty("id", "").toString().toStdString();
+        if (id.empty()) return;
+        addNote(trackId, clipId, id,
+                (int) (double) note.getProperty("pitch", 60.0),
+                (int64_t) (double) note.getProperty("start", 0.0),
+                (int64_t) (double) note.getProperty("length", 0.0),
+                (int) (double) note.getProperty("vel", 100.0));
+    }
+
+    void removeNoteRaw(const std::string& trackId, const std::string& clipId,
+                       const std::string& noteId)
+    {
+        withClipBranch(trackId, clipId, [&](Branch* clip, YTransaction* txn) {
+            if (Branch* midi = YrsDoc::childMap(clip, txn, "midi"))
+                ymap_remove(midi, txn, noteId.c_str());
+        });
     }
 
     /** Point a clip at (new) content — recorded take landing, blob repoint. */
@@ -597,11 +700,30 @@ public:
     static constexpr const char* kTrackScope = "__track__";
     /** FieldEdit.clipId prefix: "__send__:<returnId>" targets a send entry. */
     static inline const std::string kSendScopePrefix = "__send__:";
+    /** FieldEdit.clipId prefix: "__note__:<clipId>:<noteId>" targets a note. */
+    static inline const std::string kNoteScopePrefix = "__note__:";
 
     /** Track-level, mixer-level, send-level, or clip-level raw field write
         (undo engine). */
     void setFieldRaw(const FieldEdit& f, const juce::var& value)
     {
+        if (f.clipId.rfind(kNoteScopePrefix, 0) == 0)
+        {
+            const auto rest = f.clipId.substr(kNoteScopePrefix.size());
+            const auto colon = rest.find(':');
+            if (colon == std::string::npos) return;
+            const std::string clipId = rest.substr(0, colon);
+            const std::string noteId = rest.substr(colon + 1);
+            withClipBranch(f.trackId, clipId, [&](Branch* clip, YTransaction* txn) {
+                Branch* midi = YrsDoc::childMap(clip, txn, "midi");
+                if (Branch* note = midi ? YrsDoc::childMap(midi, txn, noteId.c_str()) : nullptr)
+                {
+                    YInput in = varToInput(value);
+                    ymap_insert(note, txn, f.key.c_str(), &in);
+                }
+            });
+            return;
+        }
         if (f.clipId.rfind(kSendScopePrefix, 0) == 0)
         {
             const std::string returnId = f.clipId.substr(kSendScopePrefix.size());
@@ -639,6 +761,14 @@ public:
 
     juce::var readField(const FieldEdit& f) const
     {
+        if (f.clipId.rfind(kNoteScopePrefix, 0) == 0)
+        {
+            const auto rest = f.clipId.substr(kNoteScopePrefix.size());
+            const auto colon = rest.find(':');
+            if (colon == std::string::npos) return {};
+            return noteVar(f.trackId, rest.substr(0, colon), rest.substr(colon + 1))
+                .getProperty(f.key.c_str(), juce::var());
+        }
         if (f.clipId.rfind(kSendScopePrefix, 0) == 0)
             return trackVar(f.trackId).getProperty("sends", juce::var())
                 .getProperty(juce::Identifier(f.clipId.substr(kSendScopePrefix.size())), juce::var())
@@ -684,7 +814,8 @@ public:
                 const auto type = t.getProperty("type", "audio").toString();
                 tm.kind = type == "bus" ? engine::TrackKind::Bus
                         : type == "return" ? engine::TrackKind::Return
-                                           : engine::TrackKind::Audio;
+                        : type == "instrument" ? engine::TrackKind::Instrument
+                                               : engine::TrackKind::Audio;
                 tm.output = t.getProperty("output", "").toString().toStdString();
                 if (auto* sendsObj = t.getProperty("sends", juce::var()).getDynamicObject())
                     for (const auto& sp : sendsObj->getProperties())
@@ -722,6 +853,30 @@ public:
                         cm.gainDb = (float) (double) c.getProperty("gain", 0.0);
                         cm.fadeInSamples = (int64_t) c.getProperty("fadeIn", 0);
                         cm.fadeOutSamples = (int64_t) c.getProperty("fadeOut", 0);
+                        // U5: MIDI clip = has a "midi" map of notes
+                        if (auto* midiObj = c.getProperty("midi", juce::var()).getDynamicObject())
+                        {
+                            cm.isMidi = true;
+                            for (const auto& np : midiObj->getProperties())
+                            {
+                                const juce::var& n = np.value;
+                                const auto pitch = n.getProperty("pitch", juce::var());
+                                if (!pitch.isDouble() && !pitch.isInt() && !pitch.isInt64())
+                                    continue; // nulled by undo = removed
+                                engine::NoteModel nm;
+                                nm.id = n.getProperty("id", "").toString().toStdString();
+                                nm.pitch = (int) (double) pitch;
+                                nm.start = (int64_t) (double) n.getProperty("start", 0.0);
+                                nm.length = (int64_t) (double) n.getProperty("length", 0.0);
+                                nm.velocity = (int) (double) n.getProperty("vel", 100.0);
+                                cm.notes.push_back(std::move(nm));
+                            }
+                            std::sort(cm.notes.begin(), cm.notes.end(),
+                                      [](const engine::NoteModel& a, const engine::NoteModel& b) {
+                                          return a.start != b.start ? a.start < b.start
+                                                                    : a.id < b.id;
+                                      });
+                        }
                         tm.clips.push_back(std::move(cm));
                     }
                 }
@@ -807,30 +962,46 @@ private:
     /** Insert a clip object (flat var) into an open clips branch/txn.
         NOTE: string YInputs reference temporaries; keep them alive until
         ymap_insert copies — hence the local storage vectors. */
-    static void insertClipIntoBranch(Branch* clips, YTransaction* txn, const juce::var& clip)
+    /** Storage keeping every level of a nested YInput tree alive until
+        ymap_insert copies (YInput arrays reference their children). */
+    struct InputStore
     {
-        auto* obj = clip.getDynamicObject();
-        if (clips == nullptr || obj == nullptr) return;
+        std::deque<std::vector<std::string>> keyStores, strStores;
+        std::deque<std::vector<const char*>> keyPtrs;
+        std::deque<std::vector<YInput>> valStores;
+    };
 
-        std::vector<std::string> keyStore, strStore;
+    /** var object (flat values + one-level nested objects, e.g. a MIDI
+        clip's "midi" map of flat notes) -> YInput map. */
+    static YInput buildMapInput(const juce::var& v, InputStore& store)
+    {
+        auto* obj = v.getDynamicObject();
         const auto& props = obj->getProperties();
-        keyStore.reserve((size_t) props.size());
-        strStore.reserve((size_t) props.size());
+        auto& keyStore = store.keyStores.emplace_back();
+        auto& strStore = store.strStores.emplace_back();
         for (const auto& p : props)
         {
             keyStore.push_back(p.name.toString().toStdString());
             strStore.push_back(p.value.isString() ? p.value.toString().toStdString() : "");
         }
-        std::vector<const char*> keys;
-        std::vector<YInput> vals;
+        auto& keys = store.keyPtrs.emplace_back();
+        auto& vals = store.valStores.emplace_back();
         for (int i = 0; i < props.size(); ++i)
         {
             keys.push_back(keyStore[(size_t) i].c_str());
-            const juce::var& v = props.getValueAt(i);
-            if (v.isString()) vals.push_back(yinput_string(strStore[(size_t) i].c_str()));
-            else vals.push_back(varToInput(v));
+            const juce::var& pv = props.getValueAt(i);
+            if (pv.isString()) vals.push_back(yinput_string(strStore[(size_t) i].c_str()));
+            else if (pv.getDynamicObject() != nullptr) vals.push_back(buildMapInput(pv, store));
+            else vals.push_back(varToInput(pv));
         }
-        YInput in = yinput_ymap((char**) keys.data(), vals.data(), (uint32_t) keys.size());
+        return yinput_ymap((char**) keys.data(), vals.data(), (uint32_t) keys.size());
+    }
+
+    static void insertClipIntoBranch(Branch* clips, YTransaction* txn, const juce::var& clip)
+    {
+        if (clips == nullptr || clip.getDynamicObject() == nullptr) return;
+        InputStore store;
+        YInput in = buildMapInput(clip, store);
         const std::string id = clip.getProperty("id", "").toString().toStdString();
         ymap_insert(clips, txn, id.c_str(), &in);
     }
@@ -843,6 +1014,16 @@ private:
             Branch* tracks = YrsDoc::childMap(project, txn, "tracks");
             if (Branch* track = YrsDoc::childMap(tracks, txn, trackId.c_str()))
                 fn(track, txn);
+        });
+    }
+
+    void withClipBranch(const std::string& trackId, const std::string& clipId,
+                        const std::function<void(Branch*, YTransaction*)>& fn)
+    {
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            Branch* clips = YrsDoc::childMap(track, txn, "clips");
+            if (Branch* clip = clips ? YrsDoc::childMap(clips, txn, clipId.c_str()) : nullptr)
+                fn(clip, txn);
         });
     }
 

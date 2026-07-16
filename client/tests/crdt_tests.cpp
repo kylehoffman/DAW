@@ -459,6 +459,75 @@ static void testRoutingOpsU4()
                   "track-delete undo restores output + sends");
 }
 
+static void testMidiOpsU5()
+{
+    section("9. U5 MIDI: clip + note ops sync, undo, convergence");
+    ProjectDoc a("alice"), b("bob");
+    a.initProjectIfEmpty();
+    a.addTrack("inst1", "Keys", 1, "instrument");
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    UndoEngine undo(a);
+
+    undo.record(a.addMidiClip("inst1", "mc1", 48000, 96000));
+    undo.record(a.addNote("inst1", "mc1", "n1", 60, 0, 24000, 100));
+    undo.record(a.addNote("inst1", "mc1", "n2", 64, 24000, 24000, 80));
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+
+    auto mb = b.toModel();
+    const ClipModel* mc = nullptr;
+    for (const auto& t : mb.tracks)
+        for (const auto& c : t.clips)
+            if (c.id == "mc1") mc = &c;
+    check(mb.tracks.size() == 1 && mb.tracks[0].kind == TrackKind::Instrument,
+          "peer sees the instrument track");
+    check(mc != nullptr && mc->isMidi && mc->notes.size() == 2, "peer sees the MIDI clip + notes");
+    check(mc && mc->notes[0].pitch == 60 && mc->notes[1].pitch == 64
+              && mc->notes[1].start == 24000 && mc->notes[1].velocity == 80,
+          "note fields round-trip");
+
+    // move a note; undo restores; peer converges
+    undo.record(a.setNoteField("inst1", "mc1", "n1", "start", 12000.0));
+    undo.record(a.setNoteField("inst1", "mc1", "n1", "pitch", 62.0));
+    undo.undo();
+    undo.undo();
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    mb = b.toModel();
+    for (const auto& t : mb.tracks)
+        for (const auto& c : t.clips)
+            if (c.id == "mc1")
+                check(c.notes[0].start == 0 && c.notes[0].pitch == 60,
+                      "note move/pitch undo restores original");
+
+    // remove note -> undo restores full note
+    undo.record(a.removeNote("inst1", "mc1", "n2"));
+    auto m = a.toModel();
+    for (const auto& t : m.tracks)
+        for (const auto& c : t.clips)
+            if (c.id == "mc1") check(c.notes.size() == 1, "note removed");
+    undo.undo();
+    m = a.toModel();
+    for (const auto& t : m.tracks)
+        for (const auto& c : t.clips)
+            if (c.id == "mc1")
+                check(c.notes.size() == 2 && c.notes[1].velocity == 80,
+                      "undo of note delete restores the full note");
+
+    // MIDI clip delete -> undo restores clip WITH its notes (nested restore)
+    undo.record(a.removeClip("inst1", "mc1"));
+    undo.undo();
+    m = a.toModel();
+    const ClipModel* restored = nullptr;
+    for (const auto& t : m.tracks)
+        for (const auto& c : t.clips)
+            if (c.id == "mc1") restored = &c;
+    check(restored != nullptr && restored->isMidi && restored->notes.size() == 2,
+          "undo of MIDI-clip delete restores notes (nested snapshot)");
+
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    a.doc().applyUpdate(b.doc().diffSince(a.doc().stateVector()));
+    check(a.canonicalJson() == b.canonicalJson(), "replicas converged after MIDI ops");
+}
+
 int main(int argc, char** argv)
 {
     std::printf("P1 CRDT state-layer tests (yrs %s)\n", "v0.26.0");
@@ -480,6 +549,7 @@ int main(int argc, char** argv)
     testTrackDeleteUndo();
     testTrackFieldsU2();
     testRoutingOpsU4();
+    testMidiOpsU5();
 
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

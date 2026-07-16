@@ -507,6 +507,53 @@ public:
     }
     void endMixGesture() { undo.endGesture(); }
 
+    // ---- U5 MIDI ops -----------------------------------------------------------
+
+    void addInstrumentTrack(const juce::String& name)
+    {
+        project.initProjectIfEmpty(sampleRate());
+        double maxOrd = 0;
+        for (const auto& t : model.tracks) maxOrd = std::max(maxOrd, t.ord);
+        const std::string id = "i-" + juce::Uuid().toDashedString().substring(0, 8).toStdString();
+        project.addTrack(id, name.toStdString(), maxOrd + 1, "instrument");
+        project.setTrackField(id, "color", "#911eb4"); // conventional: purple-ish
+        localEdited();
+    }
+
+    void addMidiClip(const std::string& trackId, int64_t start, int64_t length)
+    {
+        undo.record(project.addMidiClip(trackId,
+            "c-" + juce::Uuid().toDashedString().substring(0, 8).toStdString(), start, length));
+        localEdited();
+    }
+
+    /** Note edits share the clip-level lock (peer editing the same clip). */
+    void addNote(const std::string& trackId, const std::string& clipId,
+                 int pitch, int64_t start, int64_t length, int velocity)
+    {
+        if (session.isLockedByPeer(clipId)) { toast("clip locked by " + session.locks().at(clipId)); return; }
+        undo.record(project.addNote(trackId, clipId,
+            "n-" + juce::Uuid().toDashedString().substring(0, 8).toStdString(),
+            pitch, start, length, velocity));
+        localEdited();
+    }
+
+    void removeNote(const std::string& trackId, const std::string& clipId,
+                    const std::string& noteId)
+    {
+        if (session.isLockedByPeer(clipId)) { toast("clip locked by " + session.locks().at(clipId)); return; }
+        undo.record(project.removeNote(trackId, clipId, noteId));
+        localEdited();
+    }
+
+    /** Drag gestures call this repeatedly inside begin/endMixGesture. */
+    void setNoteField(const std::string& trackId, const std::string& clipId,
+                      const std::string& noteId, const char* key, double value)
+    {
+        undo.record(project.setNoteField(trackId, clipId, noteId, key, value));
+        localEdited();
+    }
+
     // ---- U4 routing ops --------------------------------------------------------
 
     void addBusTrack(const juce::String& name, const std::string& kind)

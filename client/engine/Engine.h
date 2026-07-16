@@ -76,12 +76,16 @@ public:
         int rendered = 0;
         while (rendered < numSamples)
         {
+            // U5: a jump in the timeline (seek, loop wrap, restart) means
+            // instruments must release everything from the previous position
+            discontinuity_ = pos != expectedPos_;
             int chunk = juce::jmin(numSamples - rendered, kMaxBlock); // scratch bound
             if (snap->loopEnabled && pos < snap->loopEnd)
                 chunk = (int) juce::jmin<int64_t>(chunk, snap->loopEnd - pos);
 
             renderSpan(*snap, pos, out, rendered, chunk, /*monitorOnly=*/false);
             pos += chunk;
+            expectedPos_ = pos;
             rendered += chunk;
 
             if (snap->loopEnabled && pos >= snap->loopEnd)
@@ -117,7 +121,8 @@ private:
         for (const auto& track : snap.tracks)
         {
             const int ti = trackIndex++;
-            if (track.kind != 0 && ti < kMaxMeterTracks)
+            const bool summingNode = track.kind == 1 || track.kind == 2; // bus/return
+            if (summingNode && ti < kMaxMeterTracks)
             {
                 juce::FloatVectorOperations::clear(accum_[(size_t) ti][0].data(), numSamples);
                 juce::FloatVectorOperations::clear(accum_[(size_t) ti][1].data(), numSamples);
@@ -131,10 +136,11 @@ private:
             if (monitorOnly && !track.monitor)
                 continue; // transport stopped: only monitored tracks run
 
-            // 1. track input: audio = clip mix; bus/return = what upstream
-            //    tracks deposited into this node's accumulator
+            // 1. track input: audio/instrument = clip mix; bus/return = what
+            //    upstream tracks deposited into this node's accumulator
             float* s[2] = { scratch_[0].data(), scratch_[1].data() };
-            if (track.kind != 0 && ti < kMaxMeterTracks)
+            const bool summing = track.kind == 1 || track.kind == 2;
+            if (summing && ti < kMaxMeterTracks)
             {
                 juce::FloatVectorOperations::copy(s[0], accum_[(size_t) ti][0].data(), numSamples);
                 juce::FloatVectorOperations::copy(s[1], accum_[(size_t) ti][1].data(), numSamples);
@@ -159,9 +165,38 @@ private:
                         juce::FloatVectorOperations::add(s[1], liveIn_[ic] + outOffset, numSamples);
                     }
 
-            // 2. insert chain (sandboxed plugins; dead ones bypass inside)
-            for (auto* proc : track.chain)
-                if (proc != nullptr) proc->process(s, 2, numSamples);
+            // 2. insert chain (sandboxed plugins; dead ones bypass inside).
+            //    U5 instrument tracks: chain[0] is the instrument — it gets
+            //    this block's note events; the rest are ordinary effects.
+            size_t chainStart = 0;
+            if (track.kind == 3 && !track.chain.empty())
+            {
+                int numEvents = 0;
+                if (discontinuity_) // seek/loop/restart: silence stuck notes
+                    midiEvents_[numEvents++] = { 0, 0xB0, 123, 0 };
+                if (!monitorOnly)
+                    for (const auto& clip : track.clips)
+                        for (const auto& n : clip.notes)
+                        {
+                            if (numEvents >= kMaxMidiEvents - 1) break;
+                            if (n.startSample >= pos && n.startSample < pos + numSamples)
+                                midiEvents_[numEvents++] = { (int) (n.startSample - pos),
+                                                             0x90, n.pitch, n.velocity };
+                            if (n.endSample >= pos && n.endSample < pos + numSamples
+                                && numEvents < kMaxMidiEvents)
+                                midiEvents_[numEvents++] = { (int) (n.endSample - pos),
+                                                             0x80, n.pitch, 0 };
+                        }
+                std::sort(midiEvents_, midiEvents_ + numEvents,
+                          [](const RtMidiEvent& a, const RtMidiEvent& b) {
+                              return a.sampleOffset < b.sampleOffset;
+                          });
+                if (track.chain[0] != nullptr)
+                    track.chain[0]->processMidi(s, 2, numSamples, midiEvents_, numEvents);
+                chainStart = 1;
+            }
+            for (size_t ci = chainStart; ci < track.chain.size(); ++ci)
+                if (track.chain[ci] != nullptr) track.chain[ci]->process(s, 2, numSamples);
 
             // 3. PDC: delay this track to align with the longest chain.
             //    Monitored tracks skip it — monitoring wants minimum latency,
@@ -304,6 +339,12 @@ private:
     std::atomic<float> masterPeak_ { 0.0f };
     std::vector<float> scratch_[2];
     std::array<std::array<std::vector<float>, 2>, kMaxMeterTracks> accum_; // U4
+
+    // U5 MIDI (RT-only state; preallocated event buffer)
+    static constexpr int kMaxMidiEvents = 512;
+    RtMidiEvent midiEvents_[kMaxMidiEvents];
+    int64_t expectedPos_ = -1; // next contiguous position; mismatch = jump
+    bool discontinuity_ = false;
     std::vector<DelayLine> delays_;
     const float* const* liveIn_ = nullptr; // valid within one callback only
     int liveInChannels_ = 0;

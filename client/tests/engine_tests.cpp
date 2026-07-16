@@ -623,6 +623,84 @@ static void testRoutingGraph()
     }
 }
 
+static void testMidiEngine()
+{
+    section("10. U5 MIDI engine: note events, offsets, discontinuity flush");
+
+    struct CaptureInstrument : RtProcessor
+    {
+        std::vector<RtMidiEvent> seen;
+        int blocks = 0;
+        void process(float* const*, int, int) noexcept override { ++blocks; }
+        void processMidi(float* const* ch, int n, int ns,
+                         const RtMidiEvent* ev, int numEv) override
+        {
+            for (int i = 0; i < numEv; ++i) seen.push_back(ev[i]);
+            process(ch, n, ns);
+        }
+    };
+    CaptureInstrument inst;
+
+    RenderRig rig(256);
+    ProjectModel m;
+    TrackModel t; t.id = "inst"; t.ord = 1; t.kind = TrackKind::Instrument;
+    ClipModel c; c.id = "mc"; c.isMidi = true; c.start = 1000; c.length = 4000;
+    c.notes.push_back({ "n1", 60, 0, 500, 100 });     // timeline 1000..1500
+    c.notes.push_back({ "n2", 64, 3900, 500, 90 });   // clipped at clip end 5000
+    t.clips.push_back(c);
+    PluginSlotModel slot; slot.id = "synth"; slot.ord = 1;
+    t.chain.push_back(slot);
+    m.tracks.push_back(t);
+
+    rig.compiler.resolveProcessor = [&](const std::string& id) -> RtProcessor* {
+        return id == "synth" ? &inst : nullptr;
+    };
+    rig.compiler.compileAndPublish(m);
+    rig.engine.transport().playing = true;
+    rig.engine.transport().seek(896); // note-on lands at offset 104 in block 1
+
+    rig.render(256); // 896..1152: expect all-notes-off (seek disc.) + n1 on
+    bool sawFlush = false, sawOn = false;
+    int onOffset = -1;
+    for (const auto& ev : inst.seen)
+    {
+        if (ev.status == 0xB0 && ev.data1 == 123) sawFlush = true;
+        if (ev.status == 0x90 && ev.data1 == 60) { sawOn = true; onOffset = ev.sampleOffset; }
+    }
+    check(sawFlush, "seek discontinuity emits all-notes-off first");
+    check(sawOn && onOffset == 104, "note-on lands at the exact sample offset",
+          "offset=" + std::to_string(onOffset));
+
+    inst.seen.clear();
+    rig.render(256); // 1152..1408: contiguous, no flush; n1 off at 1500? no (next)
+    for (const auto& ev : inst.seen)
+        check(!(ev.status == 0xB0 && ev.data1 == 123), "contiguous blocks don't flush");
+    inst.seen.clear();
+    rig.render(256); // 1408..1664: n1 off at 1500 -> offset 92
+    bool sawOff = false;
+    int offOffset = -1;
+    for (const auto& ev : inst.seen)
+        if (ev.status == 0x80 && ev.data1 == 60) { sawOff = true; offOffset = ev.sampleOffset; }
+    check(sawOff && offOffset == 92, "note-off at note end, exact offset",
+          "offset=" + std::to_string(offOffset));
+
+    // note clipped by clip end: off must fire at clip end (5000), not 3900+500=...
+    // n2: starts 4900 (timeline), ends min(4900+500, 5000)=5000
+    inst.seen.clear();
+    rig.engine.transport().seek(4864);
+    rig.render(256); // 4864..5120: flush + n2 on @36, off @136
+    int on2 = -1, off2 = -1;
+    for (const auto& ev : inst.seen)
+    {
+        if (ev.status == 0x90 && ev.data1 == 64) on2 = ev.sampleOffset;
+        if (ev.status == 0x80 && ev.data1 == 64) off2 = ev.sampleOffset;
+    }
+    check(on2 == 36 && off2 == 136, "note windowed to the clip boundary",
+          "on=" + std::to_string(on2) + " off=" + std::to_string(off2));
+    check(inst.blocks > 0, "instrument runs every block (tails keep ringing)");
+    rig.exchange.rtStopped();
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -634,6 +712,7 @@ int main()
     testMuteSolo();
     testMetering();
     testRoutingGraph();
+    testMidiEngine();
     testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

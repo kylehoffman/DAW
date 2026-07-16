@@ -1,5 +1,15 @@
 # UX/UI Overhaul Plan — reaching "standard DAW" conventions
 
+> **Status: U1–U5 ALL COMPLETE.** U1 (timebase/ruler/grid/snap/zoom/
+> waveforms/shortcuts), U2 (full track headers, multi-track record-arm,
+> presence badges), U3 (mixer strips + RT metering + master fader),
+> U4 (buses/sends/returns with graph PDC, C2 1.1.0), U5 (MIDI: instrument
+> tracks, note CRDT with selective inverses, SHM MIDI lane through the
+> sandbox, TestSynth fixture, piano roll with velocity lane / quantize-
+> with-strength / scale highlighting / fold, C2 1.2.0).
+> Deferred within U5 (v1.x): CC lanes, MPE, groove/humanize templates,
+> live MIDI keyboard input, clock/MTC out.
+
 **Source:** [DAWdesign.md](../DAWdesign.md) research + gap analysis against the
 current app. **Scope decisions (agreed):** visual/UX baseline first; mixer
 ships as strips over the existing engine, buses/sends follow as their own

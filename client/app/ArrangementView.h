@@ -25,6 +25,8 @@ public:
     static constexpr int kTrimGripPx = 6;
 
     std::function<void(const std::string&)> onTrackSelected; // header click
+    // U5: double-click a MIDI clip -> open it in the piano roll
+    std::function<void(const std::string& trackId, const std::string& clipId)> onOpenMidiClip;
 
     explicit ArrangementView(AppState& s) : state(s)
     {
@@ -115,9 +117,14 @@ public:
 
             if (e.mods.isPopupMenu()) { clipMenu(t.id, c.id); return; }
             state.selectClip(t.id, c.id);
-            if (e.getNumberOfClicks() == 2) // double-click = split at point
+            if (e.getNumberOfClicks() == 2)
             {
-                state.splitClipAt(t.id, c.id, sampleAt(e.x));
+                if (c.isMidi) // U5: MIDI clips open the piano roll
+                {
+                    if (onOpenMidiClip) onOpenMidiClip(t.id, c.id);
+                }
+                else
+                    state.splitClipAt(t.id, c.id, sampleAt(e.x)); // audio: split
                 return;
             }
             if (!state.beginClipGesture(t.id, c.id)) return; // peer lock: toast shown
@@ -135,9 +142,14 @@ public:
         {
             juce::PopupMenu menu;
             menu.addItem(1, "Paste clip", state.hasClipboard());
+            if (t.kind == engine::TrackKind::Instrument) // U5
+                menu.addItem(2, "New MIDI clip (4 bars)");
             menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
                                [this, tid = t.id, at = snapped(sampleAt(e.x), e)](int choice) {
                                    if (choice == 1) state.pasteClip(tid, at);
+                                   if (choice == 2)
+                                       state.addMidiClip(tid, at,
+                                           (int64_t) (tb.samplesPerBar() * 4));
                                });
             return;
         }
@@ -563,13 +575,34 @@ private:
     {
         const auto r = clipRect(c, rowY);
         if (r.getRight() < kHeaderWidth || r.getX() > getWidth()) return;
-        const bool placeholder = state.cache.get(c.assetRef) == nullptr;
+        const bool placeholder = !c.isMidi && state.cache.get(c.assetRef) == nullptr;
         const bool isSelected = state.selectedClip().clipId == c.id;
         // clips inherit the track color (U2: color propagates everywhere)
         const auto base = placeholder ? juce::Colour(0xff5a5245) : trackColour(t);
 
         g.setColour(base.withAlpha(dragClip == c.id ? 0.95f : 0.75f));
         g.fillRoundedRectangle(r.toFloat(), 4.0f);
+
+        // U5: MIDI clips show a mini note preview instead of a waveform
+        if (c.isMidi && !c.notes.empty())
+        {
+            int lo = 127, hi = 0;
+            for (const auto& n : c.notes)
+            {
+                lo = std::min(lo, n.pitch);
+                hi = std::max(hi, n.pitch);
+            }
+            const float span = (float) std::max(1, hi - lo + 1);
+            g.setColour(juce::Colours::white.withAlpha(0.75f));
+            for (const auto& n : c.notes)
+            {
+                const float nx = r.getX() + (float) n.start / (float) tb.samplesPerPixel;
+                const float nw = std::max(2.0f, (float) n.length / (float) tb.samplesPerPixel);
+                const float rowH = (r.getHeight() - 16) / span;
+                const float ny = r.getY() + 12 + (hi - n.pitch) * rowH;
+                g.fillRect(nx, ny, nw, std::max(1.5f, rowH - 1));
+            }
+        }
 
         // waveform from the peak cache
         if (const auto peaks = state.cache.peaksFor(c.assetRef))

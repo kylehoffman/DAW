@@ -12,6 +12,17 @@
 namespace daw::engine
 {
 
+/** U5 MIDI note. Times are SAMPLES relative to the clip start (single-tempo
+    v1: musical positions come from Timebase conversion at the edges). */
+struct NoteModel
+{
+    std::string id;
+    int pitch = 60;        // MIDI 0..127
+    int64_t start = 0;     // clip-relative samples
+    int64_t length = 0;
+    int velocity = 100;    // 1..127
+};
+
 struct ClipModel
 {
     std::string id;
@@ -21,6 +32,8 @@ struct ClipModel
     int64_t length = 0;
     float gainDb = 0.0f;
     int64_t fadeInSamples = 0, fadeOutSamples = 0;
+    bool isMidi = false;            // U5: MIDI clip (assetRef empty)
+    std::vector<NoteModel> notes;   // sorted (start, id) by toModel
 };
 
 struct PluginSlotModel
@@ -51,7 +64,7 @@ struct FreezeModel
 
 /** U4 routing: a track sends its post-fader output to one target and may
     additionally tap sends to return tracks. */
-enum class TrackKind { Audio, Bus, Return };
+enum class TrackKind { Audio, Bus, Return, Instrument };
 
 struct SendModel
 {

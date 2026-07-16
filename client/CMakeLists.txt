@@ -245,3 +245,22 @@ target_link_libraries(timebase_tests PRIVATE
   juce::juce_events
   juce::juce_recommended_config_flags
 )
+
+# ---- TestSynth fixture instrument (U5 test fixture; never ships) --------------
+juce_add_plugin(TestSynth
+  PRODUCT_NAME "TestSynth"
+  COMPANY_NAME "DAW Tests"
+  PLUGIN_MANUFACTURER_CODE Dwts
+  PLUGIN_CODE Tsy1
+  IS_SYNTH TRUE
+  NEEDS_MIDI_INPUT TRUE
+  FORMATS VST3
+  COPY_PLUGIN_AFTER_BUILD FALSE)
+target_sources(TestSynth PRIVATE testplugin/TestSynth.cpp)
+target_compile_definitions(TestSynth PUBLIC
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_link_libraries(TestSynth PRIVATE
+  juce::juce_audio_processors
+  juce::juce_audio_utils
+  juce::juce_recommended_config_flags
+)

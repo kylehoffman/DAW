@@ -1,6 +1,15 @@
 # C2 — Op / Wire Schema Contract
 
-**Version:** 1.1.0
+**Version:** 1.2.0
+
+> **1.2.0 (U5, MIDI):** track `type` extends to `instrument` (chain slot 0
+> is the instrument; renders like an audio source in the topo order). A
+> clip MAY carry a `midi` map (noteId → { pitch, start, length, vel } —
+> numbers, times in samples relative to the clip start); such clips have
+> `assetRef: null` and are windowed to the clip extent at compile time.
+> Note edits are LWW per field; note add/remove ship plain-data selective
+> inverses like clips. Undo-of-delete of a peer-overwritten note follows
+> the same skip-and-surface rule as every structural op.
 
 > **1.1.0 (U4):** schema additions (minor per the change policy): track
 > `type` extends to `bus` | `return`; new track-level LWW fields `output`

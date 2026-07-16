@@ -22,6 +22,15 @@ struct FadeSpec
     int64_t lengthSamples = 0; // 0 = no fade; linear for P1
 };
 
+/** U5: compiled note (timeline-ABSOLUTE samples; clip windowing applied). */
+struct NoteEvent
+{
+    int64_t startSample = 0;
+    int64_t endSample = 0;
+    uint8_t pitch = 60;
+    uint8_t velocity = 100;
+};
+
 struct ClipInstance
 {
     AudioSource source;        // owned by snapshot (C1 invariant 2)
@@ -30,16 +39,32 @@ struct ClipInstance
     int64_t length = 0;        // samples on the timeline
     float gain = 1.0f;         // linear
     FadeSpec fadeIn, fadeOut;
+    std::vector<NoteEvent> notes; // U5: non-empty = MIDI clip (source null)
 };
 
 /** RT-safe processor handle a snapshot can carry (C1 invariant 4: handle
     stays valid for the snapshot's lifetime — the owner, AppState, retires
     proxies only after no live snapshot references them). Implemented by
     plugins::PluginProxy; the engine never includes plugin machinery. */
+/** U5: one MIDI event handed to an instrument processor. */
+struct RtMidiEvent
+{
+    int sampleOffset = 0;  // within the current block
+    uint8_t status = 0;    // 0x90 note-on, 0x80 note-off, 0xB0 CC (all-notes-off)
+    uint8_t data1 = 0, data2 = 0;
+};
+
 struct RtProcessor
 {
     virtual ~RtProcessor() = default;
     virtual void process(float* const* channels, int numChannels, int numSamples) = 0;
+    /** U5 instruments: process with MIDI input. Default ignores the events
+        (plain effects); PluginProxy forwards them over the SHM bridge. */
+    virtual void processMidi(float* const* channels, int numChannels, int numSamples,
+                             const RtMidiEvent*, int /*numEvents*/)
+    {
+        process(channels, numChannels, numSamples);
+    }
 };
 
 /** U4: compiled send tap. Indices refer to snapshot track order, which the

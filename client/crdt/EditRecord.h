@@ -40,6 +40,15 @@ struct ClipSnapshot
     std::string clipId() const { return clip.getProperty("id", "").toString().toStdString(); }
 };
 
+/** U5: note-level structural snapshot (plain data at op time). */
+struct NoteSnapshot
+{
+    std::string trackId, clipId;
+    juce::var note; // flat {id, pitch, start, length, vel}
+
+    std::string noteId() const { return note.getProperty("id", "").toString().toStdString(); }
+};
+
 struct EditRecord
 {
     std::string label;    // "move clip", "split clip", ... (menu display)
@@ -48,11 +57,14 @@ struct EditRecord
     std::vector<ClipSnapshot> removed;  // undo restores these
     // whole-track structural ops: full plain-data track subtrees at op time
     std::vector<juce::var> removedTracks; // undo restores these
+    // U5 note structural ops
+    std::vector<NoteSnapshot> addedNotes;   // undo removes these
+    std::vector<NoteSnapshot> removedNotes; // undo restores these
 
     bool empty() const
     {
         return fields.empty() && added.empty() && removed.empty()
-               && removedTracks.empty();
+               && removedTracks.empty() && addedNotes.empty() && removedNotes.empty();
     }
 };
 

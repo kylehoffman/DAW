@@ -59,8 +59,13 @@ public:
         std::vector<const TrackModel*> ordered;
         ordered.reserve(model.tracks.size());
         for (const auto& t : model.tracks) ordered.push_back(&t);
-        std::sort(ordered.begin(), ordered.end(), [](const TrackModel* a, const TrackModel* b) {
-            if (a->kind != b->kind) return (int) a->kind < (int) b->kind;
+        // topo class: sources (audio + instrument) -> buses -> returns
+        const auto topoClass = [](TrackKind k) {
+            return k == TrackKind::Bus ? 1 : k == TrackKind::Return ? 2 : 0;
+        };
+        std::sort(ordered.begin(), ordered.end(), [&](const TrackModel* a, const TrackModel* b) {
+            if (topoClass(a->kind) != topoClass(b->kind))
+                return topoClass(a->kind) < topoClass(b->kind);
             return a->ord != b->ord ? a->ord < b->ord : a->id < b->id;
         });
 
@@ -84,7 +89,9 @@ public:
             node.gain = silenced ? 0.0f : dbToLinear(tm->gainDb);
             node.pan = juce::jlimit(-1.0f, 1.0f, tm->pan);
             node.monitor = isMonitored && isMonitored(*tm);
-            node.kind = (int) tm->kind;
+            node.kind = tm->kind == TrackKind::Bus ? 1
+                      : tm->kind == TrackKind::Return ? 2
+                      : tm->kind == TrackKind::Instrument ? 3 : 0;
 
             // output routing: must point at a LATER bus (topological), else
             // master — self-loops, unknown ids, and non-bus targets fall back
@@ -136,13 +143,25 @@ public:
             for (const ClipModel* cm : clips)
             {
                 ClipInstance ci;
-                ci.source = cache_.get(cm->assetRef); // null = placeholder (still syncing)
+                ci.source = cm->isMidi ? nullptr
+                                       : cache_.get(cm->assetRef); // null = placeholder
                 ci.startSample = cm->start;
                 ci.offset = cm->offset;
                 ci.length = cm->length;
                 ci.gain = dbToLinear(cm->gainDb);
                 ci.fadeIn.lengthSamples = cm->fadeInSamples;
                 ci.fadeOut.lengthSamples = cm->fadeOutSamples;
+                // U5: compile notes to timeline-absolute, windowed to the clip
+                for (const auto& nm : cm->notes)
+                {
+                    if (nm.start < 0 || nm.start >= cm->length || nm.length <= 0) continue;
+                    NoteEvent ev;
+                    ev.startSample = cm->start + nm.start;
+                    ev.endSample = cm->start + std::min(nm.start + nm.length, cm->length);
+                    ev.pitch = (uint8_t) juce::jlimit(0, 127, nm.pitch);
+                    ev.velocity = (uint8_t) juce::jlimit(1, 127, nm.velocity);
+                    ci.notes.push_back(ev);
+                }
                 node.clips.push_back(std::move(ci));
             }
 
