@@ -235,3 +235,13 @@ target_link_libraries(render_tests PRIVATE
   juce::juce_events
   juce::juce_recommended_config_flags
 )
+
+# ---- U1 timebase tests ----------------------------------------------------------
+juce_add_console_app(timebase_tests PRODUCT_NAME "timebase_tests")
+target_sources(timebase_tests PRIVATE tests/timebase_tests.cpp)
+target_compile_definitions(timebase_tests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(timebase_tests PRIVATE
+  juce::juce_core
+  juce::juce_events
+  juce::juce_recommended_config_flags
+)

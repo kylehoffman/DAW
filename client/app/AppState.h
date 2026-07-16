@@ -199,6 +199,102 @@ public:
         localEdited();
     }
 
+    // ---- clip selection (U1: shortcut target) --------------------------------
+
+    struct ClipRef { std::string trackId, clipId; bool valid() const { return !clipId.empty(); } };
+    const ClipRef& selectedClip() const { return selectedClip_; }
+    void selectClip(const std::string& trackId, const std::string& clipId)
+    {
+        selectedClip_ = { trackId, clipId };
+        notify();
+    }
+    void clearClipSelection() { selectedClip_ = {}; notify(); }
+
+    /** The selected clip's model, or nullptr if it vanished (peer delete). */
+    const engine::ClipModel* selectedClipModel() const
+    {
+        for (const auto& t : model.tracks)
+            if (t.id == selectedClip_.trackId)
+                for (const auto& c : t.clips)
+                    if (c.id == selectedClip_.clipId) return &c;
+        return nullptr;
+    }
+
+    // ---- loop region (U1: shared project state; engine wraps on it) ----------
+
+    void setLoop(int64_t start, int64_t end, bool enabled)
+    {
+        project.setSetting("loopStart", (double) std::max<int64_t>(0, start));
+        project.setSetting("loopEnd", (double) std::max(end, start));
+        project.setSetting("loopEnabled", enabled ? 1.0 : 0.0);
+        localEdited();
+    }
+    void toggleLoop() { setLoop(model.loopStart, model.loopEnd, !model.loopEnabled); }
+
+    double tempoBpm() const
+    {
+        return (double) project.settingsVar().getProperty("tempo", 120.0);
+    }
+
+    // ---- clip shortcut ops (U1) ------------------------------------------------
+
+    void cutClip(const std::string& trackId, const std::string& clipId)
+    {
+        if (session.isLockedByPeer(clipId)) { toast("locked by " + session.locks().at(clipId)); return; }
+        copyClip(trackId, clipId);
+        undo.record(project.removeClip(trackId, clipId));
+        if (selectedClip_.clipId == clipId) selectedClip_ = {};
+        localEdited();
+    }
+
+    /** Cmd+D: clone directly after itself (standard duplicate). */
+    void duplicateClip(const std::string& trackId, const std::string& clipId)
+    {
+        const auto src = project.clipVar(trackId, clipId);
+        if (!src.isObject()) return;
+        juce::var clip = src.clone();
+        const auto newStart = (double) src.getProperty("start", 0.0)
+                              + (double) src.getProperty("length", 0.0);
+        clip.getDynamicObject()->setProperty(
+            "id", "c-" + juce::Uuid().toDashedString().substring(0, 8));
+        clip.getDynamicObject()->setProperty("start", newStart);
+        project.insertClipVar(trackId, clip);
+        crdt::EditRecord rec { "duplicate clip" };
+        rec.added.push_back({ trackId, clip });
+        undo.record(std::move(rec));
+        selectClip(trackId, clip.getProperty("id", "").toString().toStdString());
+        localEdited();
+    }
+
+    /** Cmd+E: split the selected clip at the playhead. */
+    void splitSelectedAtPlayhead()
+    {
+        if (const auto* c = selectedClipModel())
+            splitClipAt(selectedClip_.trackId, c->id, engine.transport().position.load());
+    }
+
+    /** Trim gestures (left edge moves start+offset, right edge moves length).
+        Callers wrap in begin/endClipGesture like moves. */
+    void trimClipLeft(const std::string& trackId, const std::string& clipId,
+                      int64_t newStart, const engine::ClipModel& original)
+    {
+        newStart = juce::jlimit<int64_t>(
+            std::max<int64_t>(0, original.start - original.offset), // can't slip before source
+            original.start + original.length - 1, newStart);
+        const int64_t delta = newStart - original.start;
+        undo.record(project.setClipField(trackId, clipId, "start", newStart));
+        undo.record(project.setClipField(trackId, clipId, "offset", original.offset + delta));
+        undo.record(project.setClipField(trackId, clipId, "length", original.length - delta));
+        localEdited();
+    }
+    void trimClipRight(const std::string& trackId, const std::string& clipId,
+                       int64_t newEnd, const engine::ClipModel& original)
+    {
+        const int64_t length = std::max<int64_t>(1, newEnd - original.start);
+        undo.record(project.setClipField(trackId, clipId, "length", length));
+        localEdited();
+    }
+
     // ---- clip clipboard (local; copy/paste via context menu) -----------------
 
     bool hasClipboard() const { return clipboard_.isObject(); }
@@ -739,6 +835,7 @@ private:
 
     std::string monitoredTrack_; // §4.4: message thread; compiled into snapshots
     std::string selectedTrack_;  // local UI selection (record target, chain panel)
+    ClipRef selectedClip_;       // local UI selection (shortcut target)
     juce::var clipboard_;        // copied clip (plain data, local-only)
     std::string recordingTrack_, recordingClip_;
     std::set<std::string> downloading_; // in-flight asset downloads (message thread)

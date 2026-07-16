@@ -348,6 +348,28 @@ static void testPerTrackMonitor()
           std::to_string(gTrappedAllocs.load()) + " trapped");
 }
 
+static void testPeakCache()
+{
+    section("6. Waveform peak cache (U1)");
+    SampleCache cache;
+    // 2048 samples: bucket 0 ramps 0..+1, bucket 1 constant -0.5,
+    // buckets 2-3 alternate ±0.25
+    auto b = std::make_shared<juce::AudioBuffer<float>>(1, 2048);
+    for (int i = 0; i < 512; ++i) b->setSample(0, i, (float) i / 511.0f);
+    for (int i = 512; i < 1024; ++i) b->setSample(0, i, -0.5f);
+    for (int i = 1024; i < 2048; ++i) b->setSample(0, i, (i % 2) ? 0.25f : -0.25f);
+    cache.put("wave", std::move(b));
+
+    const auto peaks = cache.peaksFor("wave");
+    check(peaks != nullptr && peaks->buckets.size() == 4, "4 buckets at 512:1");
+    check(peaks->buckets[0].first == 0.0f && peaks->buckets[0].second == 1.0f,
+          "ramp bucket min/max");
+    check(peaks->buckets[1].first == -0.5f && peaks->buckets[1].second == -0.5f,
+          "constant bucket collapses");
+    check(peaks->buckets[2] == std::make_pair(-0.25f, 0.25f), "alternating bucket");
+    check(cache.peaksFor("missing") == nullptr, "placeholder assets have no peaks");
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -355,6 +377,7 @@ int main()
     testTransportAndLoop();
     testRtSafety();
     testPublishStormReclamation();
+    testPeakCache();
     testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

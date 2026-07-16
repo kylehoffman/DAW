@@ -15,6 +15,38 @@
 namespace daw::engine
 {
 
+/** Downsampled min/max pairs for waveform drawing (U1). Computed once at
+    load time on the message thread; immutable and shared like the audio. */
+struct WaveformPeaks
+{
+    static constexpr int kSamplesPerBucket = 512;
+    std::vector<std::pair<float, float>> buckets; // {min, max} across channels
+
+    static WaveformPeaks compute(const juce::AudioBuffer<float>& buf)
+    {
+        WaveformPeaks p;
+        const int n = buf.getNumSamples();
+        p.buckets.resize((size_t) ((n + kSamplesPerBucket - 1) / kSamplesPerBucket),
+                         { 0.0f, 0.0f });
+        for (size_t b = 0; b < p.buckets.size(); ++b)
+        {
+            const int start = (int) b * kSamplesPerBucket;
+            const int len = std::min(kSamplesPerBucket, n - start);
+            float lo = 1.0e9f, hi = -1.0e9f;
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            {
+                const auto range = buf.findMinMax(ch, start, len);
+                lo = std::min(lo, range.getStart());
+                hi = std::max(hi, range.getEnd());
+            }
+            p.buckets[b] = { lo, hi };
+        }
+        return p;
+    }
+};
+
+using PeaksPtr = std::shared_ptr<const WaveformPeaks>;
+
 class SampleCache
 {
 public:
@@ -43,12 +75,17 @@ public:
             (int) reader->numChannels, (int) reader->lengthInSamples);
         reader->read(buf.get(), 0, (int) reader->lengthInSamples, 0, true, true);
         AudioSource src = std::move(buf);
-        cache_[assetRef] = src;
+        put(assetRef, src); // computes waveform peaks alongside
         return src;
     }
 
     /** Register an in-memory buffer (tests, recorded takes pre-upload). */
-    void put(const std::string& assetRef, AudioSource src) { cache_[assetRef] = std::move(src); }
+    void put(const std::string& assetRef, AudioSource src)
+    {
+        if (src != nullptr)
+            peaks_[assetRef] = std::make_shared<const WaveformPeaks>(WaveformPeaks::compute(*src));
+        cache_[assetRef] = std::move(src);
+    }
 
     AudioSource get(const std::string& assetRef) const
     {
@@ -56,17 +93,32 @@ public:
         return it != cache_.end() ? it->second : nullptr;
     }
 
+    /** Waveform peaks for drawing; nullptr while the asset is a placeholder. */
+    PeaksPtr peaksFor(const std::string& assetRef) const
+    {
+        auto it = peaks_.find(assetRef);
+        return it != peaks_.end() ? it->second : nullptr;
+    }
+
     /** Drop entries no snapshot references anymore (refcount==1 means only
         the cache holds it). Call periodically from the message thread. */
     void evictUnreferenced()
     {
         for (auto it = cache_.begin(); it != cache_.end();)
-            it = (it->second.use_count() == 1) ? cache_.erase(it) : std::next(it);
+        {
+            if (it->second.use_count() == 1)
+            {
+                peaks_.erase(it->first);
+                it = cache_.erase(it);
+            }
+            else ++it;
+        }
     }
 
 private:
     juce::AudioFormatManager formats_;
     std::map<std::string, AudioSource> cache_;
+    std::map<std::string, PeaksPtr> peaks_;
 };
 
 } // namespace daw::engine

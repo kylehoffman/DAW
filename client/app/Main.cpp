@@ -124,6 +124,43 @@ public:
             return true;
         }
         if (key == juce::KeyPress('s', cmd, 0)) { state.performSave(); return true; } // §7.2
+
+        // U1: universal edit shortcuts on the selected clip (DAWdesign §5)
+        const auto sel = state.selectedClip();
+        if (key == juce::KeyPress('c', cmd, 0) && sel.valid())
+        {
+            state.copyClip(sel.trackId, sel.clipId);
+            return true;
+        }
+        if (key == juce::KeyPress('x', cmd, 0) && sel.valid())
+        {
+            state.cutClip(sel.trackId, sel.clipId);
+            return true;
+        }
+        if (key == juce::KeyPress('v', cmd, 0) && state.hasClipboard())
+        {
+            // paste at the playhead on the selected (or first) track
+            const auto track = !state.selectedTrack().empty() ? state.selectedTrack()
+                               : state.model.tracks.empty() ? std::string()
+                                                            : state.model.tracks.front().id;
+            if (!track.empty())
+                state.pasteClip(track, state.engine.transport().position.load());
+            return true;
+        }
+        if (key == juce::KeyPress('d', cmd, 0) && sel.valid())
+        {
+            state.duplicateClip(sel.trackId, sel.clipId);
+            return true;
+        }
+        if (key == juce::KeyPress('e', cmd, 0)) { state.splitSelectedAtPlayhead(); return true; }
+        if (key == juce::KeyPress('l', cmd, 0)) { arrangement.loopSelection(); return true; }
+        if (key == juce::KeyPress(juce::KeyPress::returnKey)) // return to zero
+        {
+            state.engine.transport().seek(0);
+            arrangement.repaint();
+            return true;
+        }
+        if (arrangement.handleKey(key)) return true; // Z, +/-, Cmd+4 snap
         if (key == juce::KeyPress(juce::KeyPress::spaceKey))
         {
             // space = play/stop; a quick double-tap also rewinds to the start

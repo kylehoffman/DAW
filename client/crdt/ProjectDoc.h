@@ -534,7 +534,13 @@ public:
 
         const auto settings = juce::JSON::parse(YrsDoc::jsonAt(project, txn, "settings"));
         if (settings.isObject())
+        {
             model.sampleRate = (double) settings.getProperty("sampleRate", 48000.0);
+            // loop region is project state (shared; the engine wraps on it)
+            model.loopEnabled = (double) settings.getProperty("loopEnabled", 0.0) != 0.0;
+            model.loopStart = (int64_t) (double) settings.getProperty("loopStart", 0.0);
+            model.loopEnd = (int64_t) (double) settings.getProperty("loopEnd", 0.0);
+        }
 
         const auto tracks = juce::JSON::parse(YrsDoc::jsonAt(project, txn, "tracks"));
         YrsDoc::closeTxn(txn);
