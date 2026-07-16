@@ -54,8 +54,7 @@ public:
                 recordButton.setButtonText("Rec");
                 recordButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff444444));
             }
-            else if (!state.model.tracks.empty()
-                     && state.startRecording(recordTargetTrack()))
+            else if (state.startRecording()) // captures ALL armed tracks (U2)
             {
                 recordButton.setButtonText("Stop");
                 recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::darkred);
@@ -160,6 +159,11 @@ public:
             arrangement.repaint();
             return true;
         }
+        if (key == juce::KeyPress('r', juce::ModifierKeys(), 0)) // R = record-arm
+        {
+            if (!state.selectedTrack().empty()) state.toggleArm(state.selectedTrack());
+            return true;
+        }
         if (arrangement.handleKey(key)) return true; // Z, +/-, Cmd+4 snap
         if (key == juce::KeyPress(juce::KeyPress::spaceKey))
         {
@@ -181,13 +185,6 @@ public:
         return false;
     }
 
-    /** Record lands on the selected track when it still exists, else track 1. */
-    std::string recordTargetTrack() const
-    {
-        for (const auto& t : state.model.tracks)
-            if (t.id == state.selectedTrack()) return t.id;
-        return state.model.tracks.front().id;
-    }
 
     void showHistory()
     {

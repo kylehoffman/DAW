@@ -60,11 +60,18 @@ public:
             return a->ord != b->ord ? a->ord < b->ord : a->id < b->id;
         });
 
+        // U2 mute/solo: any solo implies every non-soloed track is muted.
+        // Mute silences the OUTPUT (gain 0) — chains keep running so plugin
+        // state stays warm and the monitor path still works, like a console.
+        bool anySolo = false;
+        for (const auto& t : model.tracks) anySolo = anySolo || t.solo;
+
         snap->tracks.reserve(ordered.size());
         for (const TrackModel* tm : ordered)
         {
+            const bool silenced = tm->mute || (anySolo && !tm->solo);
             TrackNode node;
-            node.gain = dbToLinear(tm->gainDb);
+            node.gain = silenced ? 0.0f : dbToLinear(tm->gainDb);
             node.pan = juce::jlimit(-1.0f, 1.0f, tm->pan);
             node.monitor = isMonitored && isMonitored(*tm);
 

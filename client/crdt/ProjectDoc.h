@@ -124,6 +124,35 @@ public:
         return rec;
     }
 
+    /** Track-top-level LWW field (name, color, ord). Undoable. */
+    EditRecord setTrackField(const std::string& trackId, const char* key, const juce::var& value)
+    {
+        EditRecord rec { std::string("track ") + key };
+        rec.fields.push_back({ trackId, kTrackScope, key,
+                               trackVar(trackId).getProperty(key, juce::var()), value });
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            YInput in = varToInput(value);
+            ymap_insert(track, txn, key, &in);
+        });
+        return rec;
+    }
+
+    /** Mute/solo are shared mixer state (everyone hears the same mix). */
+    EditRecord setMuteSolo(const std::string& trackId, const char* key, bool on)
+    {
+        EditRecord rec { key };
+        rec.fields.push_back({ trackId, "", key,
+                               mixerVar(trackId).getProperty(key, false), juce::var(on) });
+        withTrack(trackId, [&](Branch* track, YTransaction* txn) {
+            if (Branch* mixer = YrsDoc::childMap(track, txn, "mixer"))
+            {
+                YInput v = yinput_bool(on ? 1 : 0);
+                ymap_insert(mixer, txn, key, &v);
+            }
+        });
+        return rec;
+    }
+
     EditRecord setMixer(const std::string& trackId, double gainDb, double pan)
     {
         EditRecord rec { "mixer" };
@@ -500,10 +529,21 @@ public:
         });
     }
 
-    /** Track-level or clip-level raw field write (undo engine). */
+    /** FieldEdit.clipId sentinel: the edit targets a track-top-level key
+        (name/color/ord) rather than the mixer map or a clip. */
+    static constexpr const char* kTrackScope = "__track__";
+
+    /** Track-level, mixer-level, or clip-level raw field write (undo engine). */
     void setFieldRaw(const FieldEdit& f, const juce::var& value)
     {
-        if (f.clipId.empty())
+        if (f.clipId == kTrackScope)
+        {
+            withTrack(f.trackId, [&](Branch* track, YTransaction* txn) {
+                YInput in = varToInput(value);
+                ymap_insert(track, txn, f.key.c_str(), &in);
+            });
+        }
+        else if (f.clipId.empty())
         {
             withTrack(f.trackId, [&](Branch* track, YTransaction* txn) {
                 Branch* mixer = YrsDoc::childMap(track, txn, "mixer");
@@ -520,6 +560,8 @@ public:
 
     juce::var readField(const FieldEdit& f) const
     {
+        if (f.clipId == kTrackScope)
+            return trackVar(f.trackId).getProperty(f.key.c_str(), juce::var());
         return f.clipId.empty()
             ? mixerVar(f.trackId).getProperty(f.key.c_str(), juce::var())
             : clipVar(f.trackId, f.clipId).getProperty(f.key.c_str(), juce::var());
@@ -553,9 +595,13 @@ public:
                 engine::TrackModel tm;
                 tm.id = t.getProperty("id", "").toString().toStdString();
                 tm.ord = (double) t.getProperty("ord", 0.0);
+                tm.name = t.getProperty("name", "").toString().toStdString();
+                tm.colorHex = t.getProperty("color", "").toString().toStdString();
                 const juce::var mixer = t.getProperty("mixer", juce::var());
                 tm.gainDb = (float) (double) mixer.getProperty("gain", 0.0);
                 tm.pan = (float) (double) mixer.getProperty("pan", 0.0);
+                tm.mute = (bool) mixer.getProperty("mute", false);
+                tm.solo = (bool) mixer.getProperty("solo", false);
 
                 if (auto* clipObj = t.getProperty("clips", juce::var()).getDynamicObject())
                 {

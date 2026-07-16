@@ -356,6 +356,40 @@ static void testTrackDeleteUndo()
     check(a.canonicalJson() == b.canonicalJson(), "replicas converge after delete/undo/redo/undo");
 }
 
+static void testTrackFieldsU2()
+{
+    section("7. U2 track fields: color/name/mute/solo sync + undo");
+    ProjectDoc a("alice"), b("bob");
+    makeFixture(a);
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    UndoEngine undo(a);
+
+    undo.record(a.setTrackField("t1", "color", "#e6194b"));
+    undo.record(a.setTrackField("t1", "name", "Lead Gtr"));
+    undo.record(a.setMuteSolo("t1", "mute", true));
+    undo.record(a.setMuteSolo("t2", "solo", true));
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+
+    const auto mb = b.toModel();
+    const TrackModel* t1 = nullptr;
+    const TrackModel* t2 = nullptr;
+    for (const auto& t : mb.tracks) { if (t.id == "t1") t1 = &t; if (t.id == "t2") t2 = &t; }
+    check(t1 && t1->colorHex == "#e6194b" && t1->name == "Lead Gtr" && t1->mute,
+          "peer sees color, rename, and mute");
+    check(t2 && t2->solo, "peer sees solo");
+
+    // undo walks back: solo, mute, name, color (track-scope raw writes)
+    undo.undo(); undo.undo(); undo.undo(); undo.undo();
+    b.doc().applyUpdate(a.doc().diffSince(b.doc().stateVector()));
+    const auto ma = a.toModel();
+    for (const auto& t : ma.tracks)
+        if (t.id == "t1")
+            check(t.colorHex.empty() && t.name == "Guitar" && !t.mute,
+                  "undo restores original name and clears color/mute",
+                  t.name + "/" + t.colorHex);
+    check(a.canonicalJson() == b.canonicalJson(), "replicas converged after U2 field undos");
+}
+
 int main(int argc, char** argv)
 {
     std::printf("P1 CRDT state-layer tests (yrs %s)\n", "v0.26.0");
@@ -375,6 +409,7 @@ int main(int argc, char** argv)
     testClipOps();
     testUndoEngine();
     testTrackDeleteUndo();
+    testTrackFieldsU2();
 
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

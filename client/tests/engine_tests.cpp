@@ -370,6 +370,56 @@ static void testPeakCache()
     check(cache.peaksFor("missing") == nullptr, "placeholder assets have no peaks");
 }
 
+static void testMuteSolo()
+{
+    section("7. Mute / solo compile semantics (U2)");
+    RenderRig rig(256);
+    rig.cache.put("assetA", constantBuffer(1, 48000, 0.5f));
+
+    ProjectModel m;
+    for (int i = 0; i < 2; ++i)
+    {
+        TrackModel t;
+        t.id = "t" + std::to_string(i + 1);
+        t.ord = i + 1;
+        ClipModel c;
+        c.id = t.id + "c";
+        c.assetRef = "assetA";
+        c.start = 0;
+        c.length = 48000;
+        t.clips.push_back(c);
+        m.tracks.push_back(t);
+    }
+    rig.engine.transport().playing = true;
+
+    // both audible: two center-pan unity tracks sum to 1.0
+    rig.compiler.compileAndPublish(m);
+    rig.engine.transport().seek(0);
+    rig.render(256);
+    check(std::abs(rig.left[0] - 1.0f) < 1e-5f, "baseline: both tracks sum");
+
+    // mute t1: only t2 remains
+    m.tracks[0].mute = true;
+    rig.compiler.compileAndPublish(m);
+    rig.engine.transport().seek(0);
+    rig.render(256);
+    check(std::abs(rig.left[0] - 0.5f) < 1e-5f, "mute silences that track's output");
+
+    // solo t1 (still muted): mute wins on t1, and solo implies t2 muted -> silence
+    m.tracks[0].solo = true;
+    rig.compiler.compileAndPublish(m);
+    rig.engine.transport().seek(0);
+    rig.render(256);
+    check(rig.left[0] == 0.0f, "solo+mute on same track: mute wins; non-solo muted");
+
+    // un-mute t1: solo keeps only t1
+    m.tracks[0].mute = false;
+    rig.compiler.compileAndPublish(m);
+    rig.engine.transport().seek(0);
+    rig.render(256);
+    check(std::abs(rig.left[0] - 0.5f) < 1e-5f, "solo keeps only the soloed track");
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -378,6 +428,7 @@ int main()
     testRtSafety();
     testPublishStormReclamation();
     testPeakCache();
+    testMuteSolo();
     testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

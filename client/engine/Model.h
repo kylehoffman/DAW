@@ -53,9 +53,12 @@ struct TrackModel
 {
     std::string id;
     std::string name;
+    std::string colorHex;   // "#rrggbb" — shared, propagates everywhere (U2)
     double ord = 0.0;       // fractional index (C2)
     float gainDb = 0.0f;
     float pan = 0.0f;
+    bool mute = false;      // shared mixer state (U2)
+    bool solo = false;
     std::vector<ClipModel> clips;
     std::vector<PluginSlotModel> chain; // insert chain, ordered by ord
     FreezeModel freeze;

@@ -195,6 +195,7 @@ public:
                     }
         if (selectedTrack_ == trackId) selectedTrack_.clear();
         if (monitoredTrack_ == trackId) monitoredTrack_.clear();
+        armed_.erase(trackId);
         undo.record(project.removeTrack(trackId));
         localEdited();
     }
@@ -473,9 +474,71 @@ public:
         else { stems->requestUnfreeze(trackId); localEdited(); }
     }
 
+    // ---- track mixer / identity ops (U2 headers) ------------------------------
+
+    void setTrackMute(const std::string& trackId, bool on)
+    {
+        undo.record(project.setMuteSolo(trackId, "mute", on));
+        localEdited();
+    }
+    void setTrackSolo(const std::string& trackId, bool on)
+    {
+        undo.record(project.setMuteSolo(trackId, "solo", on));
+        localEdited();
+    }
+    void setTrackColor(const std::string& trackId, const juce::String& hex)
+    {
+        undo.record(project.setTrackField(trackId, "color", hex));
+        localEdited();
+    }
+    void renameTrack(const std::string& trackId, const juce::String& name)
+    {
+        if (name.isEmpty()) return;
+        undo.record(project.setTrackField(trackId, "name", name));
+        localEdited();
+    }
+    /** Header fader/pan drags: wrap in begin/endMixGesture for one undo step. */
+    void beginMixGesture() { undo.beginGesture(); }
+    void setTrackGainPan(const std::string& trackId, double gainDb, double pan)
+    {
+        undo.record(project.setMixer(trackId, juce::jlimit(-60.0, 6.0, gainDb),
+                                     juce::jlimit(-1.0, 1.0, pan)));
+        localEdited();
+    }
+    void endMixGesture() { undo.endGesture(); }
+
+    /** Drag-reorder: place between neighbours via fractional index (C2). */
+    void reorderTrack(const std::string& trackId, int newRow)
+    {
+        std::vector<const engine::TrackModel*> others;
+        for (const auto& t : model.tracks)
+            if (t.id != trackId) others.push_back(&t);
+        newRow = juce::jlimit(0, (int) others.size(), newRow);
+        const double before = newRow > 0 ? others[(size_t) newRow - 1]->ord : 0.0;
+        const double after = newRow < (int) others.size() ? others[(size_t) newRow]->ord
+                                                          : before + 2.0;
+        undo.record(project.setTrackField(trackId, "ord", (before + after) / 2.0));
+        localEdited();
+    }
+
+    // ---- record-arm (U2: local state; record captures ALL armed tracks) -------
+
+    bool isArmed(const std::string& trackId) const { return armed_.count(trackId) > 0; }
+    void toggleArm(const std::string& trackId)
+    {
+        if (!armed_.erase(trackId)) armed_.insert(trackId);
+        notify();
+    }
+    const std::set<std::string>& armedTracks() const { return armed_; }
+
     // ---- recording take flow (§4.3): placeholder -> record -> land ----------
 
-    bool isRecording() const { return recorder.recording(); }
+    bool isRecording() const
+    {
+        for (const auto& r : recorders_)
+            if (r.recording()) return true;
+        return false;
+    }
 
     // ---- §4.4 per-track LIVE monitor (one track at a time, local-only) ------
 
@@ -509,66 +572,86 @@ public:
         return granted;
     }
 
-    /** Punch in on a track at the current transport position. Peers see a
-        placeholder clip immediately (assetRef null renders silent). */
-    bool startRecording(const std::string& trackId)
+    /** U2: punch in on EVERY armed track (standard record model). If nothing
+        is armed, the selected track is armed as a convenience. Each armed
+        track gets its own recorder + placeholder clip peers see live. */
+    bool startRecording()
     {
         if (isRecording() || model.tracks.empty()) return false;
-        const int64_t punchIn = engine.transport().position.load();
-        const juce::File take = juce::File::getSpecialLocation(juce::File::tempDirectory)
-            .getChildFile("daw-takes")
-            .getChildFile("take-" + juce::Uuid().toDashedString().substring(0, 8) + ".wav");
-        take.getParentDirectory().createDirectory();
-        if (!recorder.start(take, sampleRate(), 2, punchIn)) return false;
+        if (armed_.empty())
+        {
+            const auto fallback = !selectedTrack_.empty() ? selectedTrack_
+                                                          : model.tracks.front().id;
+            armed_.insert(fallback);
+            toast("armed " + fallback + " (nothing was record-armed)");
+        }
 
-        recordingTrack_ = trackId;
-        recordingClip_ = "c-" + juce::Uuid().toDashedString().substring(0, 8).toStdString();
-        // provisional placeholder: length grows to real value at punch-out
-        undo.record(project.addClip(recordingTrack_, recordingClip_, "", punchIn,
-                                    (int64_t) sampleRate())); // 1s placeholder
+        const int64_t punchIn = engine.transport().position.load();
+        const juce::File dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                   .getChildFile("daw-takes");
+        dir.createDirectory();
+
+        int slot = 0;
+        undo.beginGesture(); // all placeholders = one undo step
+        for (const auto& trackId : armed_)
+        {
+            if (slot >= kMaxRecorders) { toast("armed-track limit is 8; extras skipped"); break; }
+            const juce::File take = dir.getChildFile(
+                "take-" + juce::Uuid().toDashedString().substring(0, 8) + ".wav");
+            if (!recorders_[slot].start(take, sampleRate(), 2, punchIn)) continue;
+            recSlots_[slot].trackId = trackId;
+            recSlots_[slot].clipId = "c-" + juce::Uuid().toDashedString().substring(0, 8).toStdString();
+            undo.record(project.addClip(trackId, recSlots_[slot].clipId, "", punchIn,
+                                        (int64_t) sampleRate())); // 1s placeholder, grows at punch-out
+            ++slot;
+        }
+        undo.endGesture();
+        if (slot == 0) return false;
         engine.transport().playing = true;
         localEdited();
-        toast("recording…");
+        toast("recording " + std::to_string(slot) + " track(s)…");
         return true;
     }
 
-    /** Punch out: close the take, compensate for reported device latency,
-        land it locally (instantly playable), upload in the background. */
+    /** Punch out every active recorder: compensate reported device latency,
+        land takes locally (instantly playable), upload in the background. */
     void stopRecording()
     {
         if (!isRecording()) return;
-        const auto take = recorder.stop();
-
-        // §4.2: recorded material is late by reported in+out latency
         int inLat = 0, outLat = 0;
         if (auto* dev = deviceManager.getCurrentAudioDevice())
         {
             inLat = dev->getInputLatencyInSamples();
             outLat = dev->getOutputLatencyInSamples();
         }
-        const int64_t start = engine::compensatedClipStart(take.punchInSample, inLat, outLat);
 
-        const juce::String ref = net::TransferManager::hashFile(take.file);
-        cache.load(ref.toStdString(), take.file); // playable locally right now
-
+        uint64_t overruns = 0;
+        int landed = 0;
         undo.beginGesture(); // punch-out finalization = one undo step
-        undo.record(project.setClipField(recordingTrack_, recordingClip_, "start", start));
-        undo.record(project.setClipField(recordingTrack_, recordingClip_, "length", take.lengthSamples));
-        undo.record(project.setClipAssetRef(recordingTrack_, recordingClip_, ref.toStdString()));
+        for (int i = 0; i < kMaxRecorders; ++i)
+        {
+            if (!recorders_[i].recording()) continue;
+            const auto take = recorders_[i].stop();
+            overruns += recorders_[i].overruns();
+            const auto& [trackId, clipId] = recSlots_[i];
+
+            const int64_t start = engine::compensatedClipStart(take.punchInSample, inLat, outLat);
+            const juce::String ref = net::TransferManager::hashFile(take.file);
+            cache.load(ref.toStdString(), take.file); // playable locally right now
+
+            undo.record(project.setClipField(trackId, clipId, "start", start));
+            undo.record(project.setClipField(trackId, clipId, "length", take.lengthSamples));
+            undo.record(project.setClipAssetRef(trackId, clipId, ref.toStdString()));
+
+            if (transfers != nullptr) // background upload; peers download on arrival
+                std::thread([tm = transfers.get(), file = take.file] { tm->upload(file); }).detach();
+            recSlots_[i] = {};
+            ++landed;
+        }
         undo.endGesture();
         localEdited();
-
-        // background upload; peers' resolveAssets downloads on arrival
-        if (transfers != nullptr)
-        {
-            std::thread([tm = transfers.get(), file = take.file] {
-                tm->upload(file);
-            }).detach();
-        }
-        toast("take landed (" + std::to_string((int64_t) take.lengthSamples) + " samples)"
-              + (recorder.overruns() ? " — OVERRUNS!" : ""));
-        recordingTrack_.clear();
-        recordingClip_.clear();
+        toast("landed " + std::to_string(landed) + " take(s)"
+              + (overruns ? " — OVERRUNS!" : ""));
     }
 
     void sendCursor(const std::string& trackId, int64_t sample)
@@ -589,7 +672,8 @@ public:
     net::SyncSession session;
     // undo depth is a per-user system setting (§7.3 "depth configurable")
     crdt::UndoEngine undo { project, (size_t) juce::jmax(8, (int) config.get("undoDepth", 512)) };
-    engine::Recorder recorder;
+    static constexpr int kMaxRecorders = 8; // simultaneous armed tracks
+    engine::Recorder recorders_[kMaxRecorders]; // RT iterates; idle = no-op
     std::unique_ptr<net::TransferManager> transfers;
     plugins::PluginCatalog catalog;
     PluginRuntime plugins;
@@ -809,7 +893,8 @@ private:
         engine.setLiveInput(inputs, numInputs);
         engine.render(outputs, numOutputs, numSamples);
         engine.setLiveInput(nullptr, 0); // pointers die with this callback
-        recorder.captureBlock(inputs, numInputs, numSamples); // no-op unless recording
+        for (auto& r : recorders_) // each no-ops unless recording (U2 multitrack)
+            r.captureBlock(inputs, numInputs, numSamples);
     }
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
@@ -837,7 +922,9 @@ private:
     std::string selectedTrack_;  // local UI selection (record target, chain panel)
     ClipRef selectedClip_;       // local UI selection (shortcut target)
     juce::var clipboard_;        // copied clip (plain data, local-only)
-    std::string recordingTrack_, recordingClip_;
+    struct RecSlot { std::string trackId, clipId; };
+    RecSlot recSlots_[kMaxRecorders];
+    std::set<std::string> armed_; // record-arm (local, never synced)
     std::set<std::string> downloading_; // in-flight asset downloads (message thread)
     std::map<std::string, std::string> editorTrack_; // open editor -> its track
     std::map<std::string, juce::String> lastBlobB64_; // restart restore source

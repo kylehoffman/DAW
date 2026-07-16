@@ -7,6 +7,7 @@
 #include "AppState.h"
 #include "Timebase.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
 
 namespace daw::app
 {
@@ -189,11 +190,36 @@ public:
                 state.trimClipRight(dragTrack, dragClip, snapped(end, e), dragOriginal);
                 return;
             }
+            case Gesture::Fader: // horizontal drag across the fader bar
+            {
+                const auto fr = faderRect(mixRowY);
+                const double norm = juce::jlimit(0.0, 1.0,
+                    (e.x - fr.getX()) / (double) fr.getWidth());
+                state.setTrackGainPan(mixTrack, juce::jmap(norm, 0.0, 1.0, -60.0, 6.0),
+                                      mixOriginPan);
+                return;
+            }
+            case Gesture::Pan:
+            {
+                const auto pr = panRect(mixRowY);
+                const double norm = juce::jlimit(0.0, 1.0,
+                    (e.x - pr.getX()) / (double) pr.getWidth());
+                state.setTrackGainPan(mixTrack, mixOriginGain, norm * 2.0 - 1.0);
+                return;
+            }
+            case Gesture::TrackReorder:
+            {
+                // live row hint while dragging vertically over headers
+                reorderTargetRow = juce::jlimit(0, (int) state.model.tracks.size() - 1,
+                                                (e.y - kTopChrome) / kTrackHeight);
+                repaint();
+                return;
+            }
             default: return;
         }
     }
 
-    void mouseUp(const juce::MouseEvent&) override
+    void mouseUp(const juce::MouseEvent& e) override
     {
         if (gesture == Gesture::LoopStart || gesture == Gesture::LoopEnd)
         {
@@ -203,6 +229,12 @@ public:
         if (gesture == Gesture::Move || gesture == Gesture::TrimLeft
             || gesture == Gesture::TrimRight)
             state.endClipGesture(); // lock release + undo-group seal
+        if (gesture == Gesture::Fader || gesture == Gesture::Pan)
+            state.endMixGesture(); // whole drag = one undo step
+        if (gesture == Gesture::TrackReorder && reorderTargetRow >= 0
+            && e.getDistanceFromDragStartY() != 0)
+            state.reorderTrack(reorderTrackId, reorderTargetRow);
+        reorderTargetRow = -1;
         gesture = Gesture::None;
         dragClip.clear();
         repaint();
@@ -260,7 +292,8 @@ public:
     }
 
 private:
-    enum class Gesture { None, Overview, Scrub, LoopStart, LoopEnd, Move, TrimLeft, TrimRight };
+    enum class Gesture { None, Overview, Scrub, LoopStart, LoopEnd, Move, TrimLeft, TrimRight,
+                         Fader, Pan, TrackReorder };
 
     // ------------------------------------------------------------- coordinates
     void syncTimebase()
@@ -400,46 +433,139 @@ private:
     }
 
     // ------------------------------------------------------------------- rows
+    // ---- header geometry (U2: name row, button row, fader/pan row) -----------
+    juce::Rectangle<int> colorSwatchRect(int y) const { return { 6, y + 6, 12, 12 }; }
+    juce::Rectangle<int> nameRect(int y) const { return { 24, y + 3, kHeaderWidth - 54, 17 }; }
+    juce::Rectangle<int> buttonRect(int y, int index) const // M S R I
+    {
+        return { 6 + index * 24, y + 23, 20, 16 };
+    }
+    juce::Rectangle<int> faderRect(int y) const { return { 6, y + 45, kHeaderWidth - 62, 12 }; }
+    juce::Rectangle<int> panRect(int y) const { return { kHeaderWidth - 50, y + 45, 44, 12 }; }
+
+    juce::Colour trackColour(const engine::TrackModel& t) const
+    {
+        if (t.colorHex.size() == 7 && t.colorHex[0] == '#')
+            return juce::Colour::fromString("ff" + juce::String(t.colorHex).substring(1));
+        return juce::Colour(0xff3f6ea5); // default until the user picks one
+    }
+
     void paintTrackRow(juce::Graphics& g, const engine::TrackModel& t, int y)
     {
-        g.setColour(juce::Colour(0xff272c33));
+        // solo anywhere grays every non-solo lane (universal convention)
+        bool anySolo = false;
+        for (const auto& other : state.model.tracks) anySolo = anySolo || other.solo;
+        const bool silenced = t.mute || (anySolo && !t.solo);
+
+        g.setColour(juce::Colour(0xff272c33).withAlpha(silenced ? 0.55f : 1.0f));
         g.fillRect(juce::Rectangle<int>(0, y, getWidth(), kTrackHeight).withTrimmedBottom(1));
 
         const bool selected = state.selectedTrack() == t.id;
         g.setColour(selected ? juce::Colour(0xff3d4a5c) : juce::Colour(0xff323942));
         g.fillRect(0, y, kHeaderWidth, kTrackHeight - 1);
-        if (selected)
-        {
-            g.setColour(juce::Colour(0xff5a8fd6));
-            g.fillRect(0, y, 3, kTrackHeight - 1);
-        }
-        g.setColour(juce::Colours::white.withAlpha(selected ? 1.0f : 0.85f));
-        g.setFont(13.0f);
-        g.drawText(t.name.empty() ? t.id : t.name, 10, y, kHeaderWidth - 44, kTrackHeight,
-                   juce::Justification::centredLeft);
+        g.setColour(trackColour(t));
+        g.fillRect(0, y, 3, kTrackHeight - 1); // color edge doubles as accent
 
-        const auto m = monitorChipRect(y);
-        const bool monitored = state.monitoredTrack() == t.id;
-        g.setColour(monitored ? juce::Colour(0xffd08a2b) : juce::Colour(0xff454d57));
-        g.fillRoundedRectangle(m.toFloat(), 3.0f);
-        g.setColour(monitored ? juce::Colours::black : juce::Colours::white.withAlpha(0.75f));
-        g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-        g.drawText("M", m, juce::Justification::centred);
+        // row 1: swatch + name (+ avatars of peers working here)
+        g.setColour(trackColour(t));
+        g.fillRoundedRectangle(colorSwatchRect(y).toFloat(), 2.0f);
+        g.setColour(juce::Colours::white.withAlpha(selected ? 1.0f : 0.8f));
+        g.setFont(juce::FontOptions(12.0f, selected ? juce::Font::bold : 0));
+        g.drawText(t.name.empty() ? t.id : t.name, nameRect(y),
+                   juce::Justification::centredLeft);
+        paintHeaderAvatars(g, t.id, y);
+
+        // row 2: M S R I chips
+        struct Chip { const char* label; bool on; juce::Colour onColour; };
+        const Chip chips[4] = {
+            { "M", t.mute, juce::Colour(0xffd0a02b) },
+            { "S", t.solo, juce::Colour(0xff2b9ed0) },
+            { "R", state.isArmed(t.id), juce::Colour(0xffd04a2b) },
+            { "I", state.monitoredTrack() == t.id, juce::Colour(0xffd08a2b) },
+        };
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto r = buttonRect(y, i);
+            g.setColour(chips[i].on ? chips[i].onColour : juce::Colour(0xff454d57));
+            g.fillRoundedRectangle(r.toFloat(), 3.0f);
+            g.setColour(chips[i].on ? juce::Colours::black : juce::Colours::white.withAlpha(0.7f));
+            g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+            g.drawText(chips[i].label, r, juce::Justification::centred);
+        }
+
+        // row 3: gain fader + pan
+        const auto fr = faderRect(y);
+        g.setColour(juce::Colour(0xff1a1e23));
+        g.fillRoundedRectangle(fr.toFloat(), 3.0f);
+        const float norm = juce::jmap(juce::jlimit(-60.0f, 6.0f, t.gainDb), -60.0f, 6.0f, 0.0f, 1.0f);
+        g.setColour(trackColour(t).withAlpha(0.85f));
+        g.fillRoundedRectangle(fr.toFloat().withWidth(std::max(3.0f, norm * fr.getWidth())), 3.0f);
+        g.setColour(juce::Colours::white.withAlpha(0.5f));
+        g.setFont(juce::FontOptions(8.5f));
+        g.drawText(juce::String(t.gainDb, 1) + "dB", fr, juce::Justification::centred);
+
+        const auto pr = panRect(y);
+        g.setColour(juce::Colour(0xff1a1e23));
+        g.fillRoundedRectangle(pr.toFloat(), 3.0f);
+        const float px = pr.getX() + (t.pan * 0.5f + 0.5f) * pr.getWidth();
+        g.setColour(juce::Colours::white.withAlpha(0.15f));
+        g.fillRect(pr.getCentreX(), pr.getY() + 2, 1, pr.getHeight() - 4); // centre detent
+        g.setColour(juce::Colours::white.withAlpha(0.8f));
+        g.fillRoundedRectangle(px - 2.0f, (float) pr.getY() + 1, 4.0f, (float) pr.getHeight() - 2, 2.0f);
 
         g.saveState();
         g.reduceClipRegion(kHeaderWidth, y, getWidth() - kHeaderWidth, kTrackHeight);
         for (const auto& c : t.clips) paintClip(g, t, c, y);
+        if (silenced)
+        {
+            g.setColour(juce::Colour(0xff1d2126).withAlpha(0.45f));
+            g.fillRect(kHeaderWidth, y, getWidth() - kHeaderWidth, kTrackHeight - 1);
+        }
         g.restoreState();
     }
 
-    void paintClip(juce::Graphics& g, const engine::TrackModel&,
+    /** §10: colored avatar chips for peers whose cursor/lock is on this
+        track — "X is working here". */
+    void paintHeaderAvatars(juce::Graphics& g, const std::string& trackId, int y)
+    {
+        int x = kHeaderWidth - 18;
+        for (const auto& [userId, peer] : state.session.peers())
+        {
+            const auto cursor = peer.lastMessage.getProperty("cursor", juce::var());
+            bool here = cursor.isObject()
+                        && cursor.getProperty("trackId", "").toString().toStdString() == trackId;
+            if (!here) // also: holding a lock on any clip of this track
+                for (const auto& [obj, holder] : state.session.locks())
+                    if (holder == userId.toStdString() && clipIsOnTrack(obj, trackId)) here = true;
+            if (!here) continue;
+            g.setColour(holderColour(userId.toStdString()));
+            g.fillEllipse((float) x, (float) y + 4, 12.0f, 12.0f);
+            g.setColour(juce::Colours::black);
+            g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+            g.drawText(userId.substring(0, 1).toUpperCase(),
+                       x, y + 4, 12, 12, juce::Justification::centred);
+            x -= 14;
+        }
+    }
+
+    bool clipIsOnTrack(const std::string& clipId, const std::string& trackId) const
+    {
+        for (const auto& t : state.model.tracks)
+            if (t.id == trackId)
+                for (const auto& c : t.clips)
+                    if (c.id == clipId) return true;
+        return false;
+    }
+
+    void paintClip(juce::Graphics& g, const engine::TrackModel& t,
                    const engine::ClipModel& c, int rowY)
     {
         const auto r = clipRect(c, rowY);
         if (r.getRight() < kHeaderWidth || r.getX() > getWidth()) return;
         const bool placeholder = state.cache.get(c.assetRef) == nullptr;
         const bool isSelected = state.selectedClip().clipId == c.id;
-        const auto base = placeholder ? juce::Colour(0xff5a5245) : juce::Colour(0xff3f6ea5);
+        // clips inherit the track color (U2: color propagates everywhere)
+        const auto base = placeholder ? juce::Colour(0xff5a5245) : trackColour(t);
 
         g.setColour(base.withAlpha(dragClip == c.id ? 0.95f : 0.75f));
         g.fillRoundedRectangle(r.toFloat(), 4.0f);
@@ -510,18 +636,81 @@ private:
         if (e.mods.isPopupMenu())
         {
             juce::PopupMenu menu;
+            menu.addItem("Rename track", [this, tid = t.id, rowY] { beginRename(tid, rowY); });
             menu.addItem("Delete track", [this, trackId = t.id] { state.removeTrack(trackId); });
             menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
             return;
         }
-        if (monitorChipRect(rowY).contains(e.getPosition()))
+        if (colorSwatchRect(rowY).contains(e.getPosition())) { colorMenu(t.id); return; }
+        if (e.getNumberOfClicks() == 2 && nameRect(rowY).contains(e.getPosition()))
         {
-            state.toggleMonitor(t.id);
-            repaint();
+            beginRename(t.id, rowY);
+            return;
+        }
+        const std::array<std::function<void()>, 4> chipActions = {
+            [&] { state.setTrackMute(t.id, !t.mute); },
+            [&] { state.setTrackSolo(t.id, !t.solo); },
+            [&] { state.toggleArm(t.id); },
+            [&] { state.toggleMonitor(t.id); },
+        };
+        for (int i = 0; i < 4; ++i)
+            if (buttonRect(rowY, i).contains(e.getPosition()))
+            {
+                chipActions[(size_t) i]();
+                repaint();
+                return;
+            }
+        if (faderRect(rowY).contains(e.getPosition()) || panRect(rowY).contains(e.getPosition()))
+        {
+            gesture = faderRect(rowY).contains(e.getPosition()) ? Gesture::Fader : Gesture::Pan;
+            mixTrack = t.id;
+            mixRowY = rowY;
+            mixOriginGain = t.gainDb;
+            mixOriginPan = t.pan;
+            state.beginMixGesture();
+            if (e.getNumberOfClicks() == 2) // double-click resets (0 dB / centre)
+                state.setTrackGainPan(t.id, gesture == Gesture::Fader ? 0.0 : t.gainDb,
+                                      gesture == Gesture::Pan ? 0.0 : t.pan);
             return;
         }
         state.selectTrack(t.id);
         if (onTrackSelected) onTrackSelected(t.id);
+        gesture = Gesture::TrackReorder; // drag vertically to reorder
+        reorderTrackId = t.id;
+    }
+
+    void beginRename(const std::string& trackId, int rowY)
+    {
+        renameEditor = std::make_unique<juce::TextEditor>();
+        addAndMakeVisible(*renameEditor);
+        renameEditor->setBounds(nameRect(rowY).expanded(2));
+        for (const auto& t : state.model.tracks)
+            if (t.id == trackId) renameEditor->setText(t.name.empty() ? t.id : t.name);
+        renameEditor->selectAll();
+        renameEditor->grabKeyboardFocus();
+        renameEditor->onReturnKey = [this, trackId] {
+            state.renameTrack(trackId, renameEditor->getText());
+            renameEditor = nullptr; // deletes the editor (safe: last statement)
+        };
+        renameEditor->onEscapeKey = [this] { renameEditor = nullptr; };
+        renameEditor->onFocusLost = [this] { renameEditor = nullptr; };
+    }
+
+    void colorMenu(const std::string& trackId)
+    {
+        static const char* palette[] = { "#e6194b", "#f58231", "#d0a02b", "#3cb44b",
+                                         "#46b8b0", "#4363d8", "#911eb4", "#f032e6",
+                                         "#9a6324", "#808080" };
+        juce::PopupMenu menu;
+        for (const auto* hex : palette)
+        {
+            juce::PopupMenu::Item item { juce::String(hex) };
+            item.itemID = -1;
+            item.action = [this, trackId, hex] { state.setTrackColor(trackId, hex); };
+            item.colour = juce::Colour::fromString("ff" + juce::String(hex).substring(1));
+            menu.addItem(std::move(item));
+        }
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this));
     }
 
     void clipMenu(const std::string& tid, const std::string& cid)
@@ -569,10 +758,6 @@ private:
         return -1;
     }
 
-    juce::Rectangle<int> monitorChipRect(int rowY) const
-    {
-        return { kHeaderWidth - 32, rowY + (kTrackHeight - 20) / 2, 22, 20 };
-    }
 
     juce::Colour holderColour(const std::string& holder) const
     {
@@ -596,6 +781,13 @@ private:
     std::string dragClip, dragTrack;
     engine::ClipModel dragOriginal;
     std::pair<int64_t, int64_t> pendingLoop { 0, 0 };
+
+    // header gestures (U2)
+    std::string mixTrack, reorderTrackId;
+    int mixRowY = 0;
+    double mixOriginGain = 0.0, mixOriginPan = 0.0;
+    int reorderTargetRow = -1;
+    std::unique_ptr<juce::TextEditor> renameEditor;
 };
 
 } // namespace daw::app
