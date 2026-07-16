@@ -89,6 +89,20 @@ public:
 
     uint64_t lastRenderedVersion() const { return lastRenderedVersion_.load(std::memory_order_relaxed); }
 
+    // ---- U3 metering: RT writes peak-holds, the UI consumes + decays --------
+    static constexpr int kMaxMeterTracks = 64;
+
+    /** Post-fader peak since the last consume (UI thread; resets the hold). */
+    float consumeTrackPeak(int trackIndex) noexcept
+    {
+        if (trackIndex < 0 || trackIndex >= kMaxMeterTracks) return 0.0f;
+        return trackPeaks_[(size_t) trackIndex].exchange(0.0f, std::memory_order_relaxed);
+    }
+    float consumeMasterPeak() noexcept
+    {
+        return masterPeak_.exchange(0.0f, std::memory_order_relaxed);
+    }
+
 private:
     void renderSpan(const Snapshot& snap, int64_t pos,
                     float* const* out, int outOffset, int numSamples,
@@ -140,7 +154,28 @@ private:
                              * snap.masterGain;
             juce::FloatVectorOperations::addWithMultiply(out[0] + outOffset, s[0], gL, numSamples);
             juce::FloatVectorOperations::addWithMultiply(out[1] + outOffset, s[1], gR, numSamples);
+
+            // U3 metering: post-fader peak-hold (single RT writer; UI consumes)
+            if (ti < kMaxMeterTracks)
+            {
+                const auto rangeL = juce::FloatVectorOperations::findMinAndMax(s[0], numSamples);
+                const auto rangeR = juce::FloatVectorOperations::findMinAndMax(s[1], numSamples);
+                const float peak = juce::jmax(std::abs(rangeL.getStart()), rangeL.getEnd(),
+                                              std::abs(rangeR.getStart()), rangeR.getEnd())
+                                   * juce::jmax(gL, gR);
+                auto& slot = trackPeaks_[(size_t) ti];
+                if (peak > slot.load(std::memory_order_relaxed))
+                    slot.store(peak, std::memory_order_relaxed);
+            }
         }
+
+        // master bus peak over the freshly summed span
+        const auto mL = juce::FloatVectorOperations::findMinAndMax(out[0] + outOffset, numSamples);
+        const auto mR = juce::FloatVectorOperations::findMinAndMax(out[1] + outOffset, numSamples);
+        const float mp = juce::jmax(std::abs(mL.getStart()), mL.getEnd(),
+                                    std::abs(mR.getStart()), mR.getEnd());
+        if (mp > masterPeak_.load(std::memory_order_relaxed))
+            masterPeak_.store(mp, std::memory_order_relaxed);
     }
 
     void mixClips(const TrackNode& track, int64_t pos, float* const* s, int numSamples) noexcept
@@ -203,6 +238,8 @@ private:
     SnapshotExchange& exchange_;
     Transport transport_;
     std::atomic<uint64_t> lastRenderedVersion_ { 0 };
+    std::atomic<float> trackPeaks_[kMaxMeterTracks] {};
+    std::atomic<float> masterPeak_ { 0.0f };
     std::vector<float> scratch_[2];
     std::vector<DelayLine> delays_;
     const float* const* liveIn_ = nullptr; // valid within one callback only

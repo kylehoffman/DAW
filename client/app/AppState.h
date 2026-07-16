@@ -507,6 +507,14 @@ public:
     }
     void endMixGesture() { undo.endGesture(); }
 
+    /** Master fader (project setting — shared, like a console's main fader).
+        Not undoable (settings edits aren't in the undo history). */
+    void setMasterGain(double gainDb)
+    {
+        project.setSetting("masterGain", juce::jlimit(-60.0, 6.0, gainDb));
+        localEdited();
+    }
+
     /** Drag-reorder: place between neighbours via fractional index (C2). */
     void reorderTrack(const std::string& trackId, int newRow)
     {

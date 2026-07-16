@@ -420,6 +420,38 @@ static void testMuteSolo()
     check(std::abs(rig.left[0] - 0.5f) < 1e-5f, "solo keeps only the soloed track");
 }
 
+static void testMetering()
+{
+    section("8. RT metering: peak-hold consume (U3)");
+    RenderRig rig(256);
+    rig.cache.put("assetA", constantBuffer(1, 48000, 0.5f));
+
+    ProjectModel m;
+    TrackModel t; t.id = "t1"; t.ord = 1;
+    ClipModel c; c.id = "c1"; c.assetRef = "assetA"; c.start = 0; c.length = 48000;
+    t.clips.push_back(c);
+    m.tracks.push_back(t);
+    rig.compiler.compileAndPublish(m);
+
+    rig.engine.transport().playing = true;
+    rig.engine.transport().seek(0);
+    rig.render(256);
+
+    const float trackPeak = rig.engine.consumeTrackPeak(0);
+    const float masterPeak = rig.engine.consumeMasterPeak();
+    check(std::abs(trackPeak - 0.5f) < 1e-3f, "track peak ≈ source level (unity, center)",
+          std::to_string(trackPeak));
+    check(std::abs(masterPeak - 0.5f) < 1e-3f, "master peak matches the mono mix");
+    check(rig.engine.consumeTrackPeak(0) == 0.0f, "consume resets the hold");
+    check(rig.engine.consumeTrackPeak(63) == 0.0f && rig.engine.consumeTrackPeak(999) == 0.0f,
+          "out-of-range indices are safe");
+
+    // silence after stop: no stale peaks
+    rig.engine.transport().playing = false;
+    rig.render(256);
+    check(rig.engine.consumeTrackPeak(0) == 0.0f, "stopped transport meters at zero");
+}
+
 int main()
 {
     std::printf("P1 engine core tests\n");
@@ -429,6 +461,7 @@ int main()
     testPublishStormReclamation();
     testPeakCache();
     testMuteSolo();
+    testMetering();
     testPerTrackMonitor();
     std::printf("\n%s\n", failures == 0 ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED");
     return failures == 0 ? 0 : 1;

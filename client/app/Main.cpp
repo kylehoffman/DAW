@@ -8,6 +8,7 @@
 #include "ArrangementView.h"
 #include "ChainPanel.h"
 #include "HistoryPanel.h"
+#include "MixerPanel.h"
 #include "SettingsPanel.h"
 #include <juce_gui_extra/juce_gui_extra.h>
 
@@ -20,15 +21,20 @@ class MainComponent : public juce::Component,
 public:
     MainComponent(const juce::String& userId, const juce::String& host, int port,
                   const juce::String& projectId)
-        : state(userId), arrangement(state), chainPanel(state)
+        : state(userId), arrangement(state), chainPanel(state), mixer(state)
     {
         state.onModelChanged = [this] {
             arrangement.repaint();
             chainPanel.refresh();
+            mixer.repaint();
             refreshStatus();
         };
         arrangement.onTrackSelected = [this](const std::string& trackId) {
             chainPanel.setSelectedTrack(trackId);
+        };
+        mixer.onTrackSelected = [this](const std::string& trackId) {
+            chainPanel.setSelectedTrack(trackId);
+            arrangement.repaint();
         };
         state.onToast = [this](const juce::String& msg) {
             toastText = msg;
@@ -76,9 +82,15 @@ public:
             b->setWantsKeyboardFocus(false); // space must reach keyPressed, not buttons
             addAndMakeVisible(b);
         }
+        mixerButton.setClickingTogglesState(true);
+        mixerButton.onClick = [this] { setMixerVisible(mixerButton.getToggleState()); };
+        mixerButton.setWantsKeyboardFocus(false);
+        addAndMakeVisible(mixerButton);
+
         addAndMakeVisible(status);
         addAndMakeVisible(arrangement);
         addAndMakeVisible(chainPanel);
+        addChildComponent(mixer); // hidden until toggled (X or the button)
         status.setJustificationType(juce::Justification::centredRight);
         setSize(1100, 620);
 
@@ -106,9 +118,20 @@ public:
         historyButton.setBounds(bar.removeFromLeft(70));
         bar.removeFromLeft(6);
         settingsButton.setBounds(bar.removeFromLeft(70));
+        bar.removeFromLeft(6);
+        mixerButton.setBounds(bar.removeFromLeft(60));
         status.setBounds(bar);
+        if (mixer.isVisible())
+            mixer.setBounds(r.removeFromBottom(MixerPanel::kPanelH));
         chainPanel.setBounds(r.removeFromRight(ChainPanel::kWidth));
         arrangement.setBounds(r);
+    }
+
+    void setMixerVisible(bool visible)
+    {
+        mixer.setVisible(visible);
+        mixerButton.setToggleState(visible, juce::dontSendNotification);
+        resized();
     }
 
     void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff14171a)); }
@@ -157,6 +180,11 @@ public:
         {
             state.engine.transport().seek(0);
             arrangement.repaint();
+            return true;
+        }
+        if (key == juce::KeyPress('x', juce::ModifierKeys(), 0)) // X = mixer (Logic)
+        {
+            setMixerVisible(!mixer.isVisible());
             return true;
         }
         if (key == juce::KeyPress('r', juce::ModifierKeys(), 0)) // R = record-arm
@@ -221,10 +249,11 @@ private:
     AppState state;
     ArrangementView arrangement;
     ChainPanel chainPanel;
+    MixerPanel mixer;
     juce::TextButton playButton { "Play" }, rewindButton { "|<" }, addTrackButton { "+ Track" };
     juce::TextButton recordButton { "Rec" };
     juce::TextButton saveButton { "Save" }, historyButton { "History" },
-                     settingsButton { "Settings" };
+                     settingsButton { "Settings" }, mixerButton { "Mixer" };
     juce::Label status;
     juce::String statusText;
     juce::String toastText;

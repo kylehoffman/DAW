@@ -578,6 +578,7 @@ public:
         if (settings.isObject())
         {
             model.sampleRate = (double) settings.getProperty("sampleRate", 48000.0);
+            model.masterGainDb = (float) (double) settings.getProperty("masterGain", 0.0);
             // loop region is project state (shared; the engine wraps on it)
             model.loopEnabled = (double) settings.getProperty("loopEnabled", 0.0) != 0.0;
             model.loopStart = (int64_t) (double) settings.getProperty("loopStart", 0.0);
